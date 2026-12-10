@@ -39,7 +39,7 @@ def test_packaging_includes_cli_and_signed_release_configuration():
     assert data["dependencies"]["electron-updater"]
     assert "bundle:cli" in data["scripts"]["dist"]
     source = (ROOT / "desktop" / "main.js").read_text()
-    assert source.index('"freehand", "freehand"') < source.index('const dirs =')
+    assert source.index('"freehand", exe') < source.index('const dirs =')
     updates = (ROOT / "desktop" / "updates.js").read_text()
     assert "updates.js" in data["build"]["files"]
     assert 'autoUpdater.autoDownload = false' in updates

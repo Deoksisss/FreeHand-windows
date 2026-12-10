@@ -337,7 +337,8 @@
     "Freehand talks to the model service you choose, with your own account or key.":
       "Freehand 直接连接你选择的模型服务，使用你自己的账户或密钥。",
     "Connect a model to send this. Your message stays here until you do.": "连接一个模型后才能发送，消息会一直留在这里。",
-    "Use your ChatGPT plan": "使用你的 ChatGPT 订阅", "Paste an OpenAI API key": "粘贴 OpenAI API 密钥",
+    "Use your ChatGPT plan": "使用你的 ChatGPT 订阅", "Use your Google account": "使用你的 Google 账号",
+    "Paste an OpenAI API key": "粘贴 OpenAI API 密钥",
     "Billed to your API account": "按你的 API 账户计费", "Paste an Anthropic API key": "粘贴 Anthropic API 密钥",
     "Claude models": "Claude 系列模型", "Other providers": "其他服务商", "More services": "更多服务", "API key": "API 密钥",
     "Pick the service you have an account with to start.": "选择一个你有账户的服务开始。",

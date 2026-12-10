@@ -5,13 +5,14 @@ each takes it on a file descriptor of its own.
 """
 from __future__ import annotations
 
-import fcntl
 import io
 import json
 import threading
 
 import pytest
 from rich.console import Console
+
+fcntl = pytest.importorskip("fcntl")
 
 from fakes import FakeResponses, call, say, transcript
 from repl_driver import wait_until
