@@ -6,7 +6,14 @@ A separate process group per server lets cancellation stop HTTP requests as well
 from __future__ import annotations
 
 import contextlib
-import fcntl
+try:
+    import fcntl
+except ImportError:
+    fcntl = None  # type: ignore[assignment]
+try:
+    import msvcrt
+except ImportError:
+    msvcrt = None  # type: ignore[assignment]
 import json
 import os
 import queue
@@ -166,8 +173,12 @@ class Slot:
             proc, self.proc = self.proc, None
             if proc:
                 # Killing the whole group also closes any browser/MCP descendants started by the server.
-                with contextlib.suppress(ProcessLookupError):
-                    os.killpg(proc.pid, signal.SIGKILL)
+                if os.name == "nt":
+                    from freehand.runtime.agent import _kill_process_tree
+                    _kill_process_tree(proc)
+                else:
+                    with contextlib.suppress(ProcessLookupError):
+                        os.killpg(proc.pid, signal.SIGKILL)
                 proc.wait()
                 proc.stdin.close()
                 proc.stdout.close()
@@ -186,9 +197,19 @@ class Slot:
                     # a frozen desktop CLI has no -m: its entry point (desktop/bundle_entry.py) runs the worker
                     command = ([sys.executable, "__acp_mcp__"] if getattr(sys, "frozen", False)
                                else [sys.executable, "-m", "freehand.acp_mcp"])
-                    self.proc = subprocess.Popen(command,
-                                                 stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                                                 stderr=subprocess.DEVNULL, start_new_session=True)
+                    popen_kwargs: dict[str, Any] = {
+                        "stdin": subprocess.PIPE,
+                        "stdout": subprocess.PIPE,
+                        "stderr": subprocess.DEVNULL,
+                    }
+                    if os.name == "nt":
+                        popen_kwargs["creationflags"] = (
+                            getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0x200)
+                            | getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
+                        )
+                    else:
+                        popen_kwargs["start_new_session"] = True
+                    self.proc = subprocess.Popen(command, **popen_kwargs)
                     proc, replies = self.proc, self.replies
                     proc.stdin.write((json.dumps({"name": self.name, "spec": self.spec}) + "\n").encode())
 
@@ -224,9 +245,17 @@ class Broker:
         self.directory = directory
         state = directory / ".state"
         state.mkdir(exist_ok=True)
-        self.lease = (state / "acp.lock").open("a")
+        self.lease = (state / "acp.lock").open("a+")
         try:
-            fcntl.flock(self.lease, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            if fcntl is not None:
+                fcntl.flock(self.lease, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            elif msvcrt is not None:
+                self.lease.seek(0, os.SEEK_END)
+                if self.lease.tell() == 0:
+                    self.lease.write("0")
+                    self.lease.flush()
+                self.lease.seek(0)
+                msvcrt.locking(self.lease.fileno(), msvcrt.LK_NBLCK, 1)
         except OSError:
             self.lease.close()
             raise ValueError("This session is already connected to another ACP client.") from None
@@ -238,7 +267,7 @@ class Broker:
         self.sock: socket.socket | None = None
         try:
             old = binding(directory, reconnect=True) or {}
-            self.root = Path(tempfile.mkdtemp(prefix="freehand-acp-", dir="/tmp"))
+            self.root = Path(tempfile.mkdtemp(prefix="freehand-acp-"))
             self.path = self.root / "mcp.sock"
             self.sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
             self.sock.bind(str(self.path))

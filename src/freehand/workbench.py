@@ -273,13 +273,27 @@ def validate_advanced(values: dict) -> None:
 
 
 def locked(path: Path) -> bool:
+    lock_file = path / ".state" / "session.lock"
     try:
         import fcntl
-        with (path / ".state" / "session.lock").open("r") as stream:
+        with lock_file.open("r") as stream:
             try:
                 fcntl.flock(stream, fcntl.LOCK_SH | fcntl.LOCK_NB)
                 fcntl.flock(stream, fcntl.LOCK_UN)
             except BlockingIOError:
+                return True
+        return False
+    except ImportError:
+        pass
+    except OSError:
+        return False
+    try:
+        import msvcrt
+        with lock_file.open("r+b") as stream:
+            try:
+                msvcrt.locking(stream.fileno(), msvcrt.LK_NBLCK, 1)
+                msvcrt.locking(stream.fileno(), msvcrt.LK_UNLCK, 1)
+            except OSError:
                 return True
     except (ImportError, OSError):
         pass

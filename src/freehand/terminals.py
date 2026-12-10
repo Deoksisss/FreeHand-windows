@@ -17,52 +17,78 @@ from typing import Any
 
 class Terminal:
     def __init__(self, cwd: Path, owner: str) -> None:
-        if os.name != "posix":
-            raise ValueError("Integrated terminals currently require macOS or Linux.")
-        import fcntl
-        import termios
         self.id, self.owner, self.cwd, self.name = uuid.uuid4().hex, owner, str(cwd), ""
         self.lock = threading.Lock()
         self.output, self.offset = "", 0
         self.started = time.time()
-        self.fd, slave = os.openpty()
-        try:
-            os.set_blocking(self.fd, False)
-            fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 30, 100, 0, 0))
-            shell = os.environ.get("SHELL") or "/bin/bash"
+        self.fd: int | None = None
+        if os.name == "posix":
+            import fcntl
+            import termios
+            self.fd, slave = os.openpty()
+            try:
+                os.set_blocking(self.fd, False)
+                fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 30, 100, 0, 0))
+                shell = os.environ.get("SHELL") or "/bin/bash"
+                env = {**os.environ, "TERM": "xterm-256color", "COLORTERM": "truecolor"}
+                command = ([sys.executable, "__terminal__", shell] if getattr(sys, "frozen", False)
+                           else [sys.executable, "-m", "freehand.terminal_child", shell])
+                self.process = subprocess.Popen(command, cwd=cwd, stdin=slave, stdout=slave, stderr=slave,
+                                                start_new_session=True, env=env)
+            except BaseException:
+                os.close(self.fd)
+                raise
+            finally:
+                os.close(slave)
+        else:
+            from freehand.runtime.agent import _find_shell
+            shell, _ = _find_shell()
+            args = [shell, "-i"] if Path(shell).stem.lower() == "bash" else [shell]
             env = {**os.environ, "TERM": "xterm-256color", "COLORTERM": "truecolor"}
-            command = ([sys.executable, "__terminal__", shell] if getattr(sys, "frozen", False)
-                       else [sys.executable, "-m", "freehand.terminal_child", shell])
-            self.process = subprocess.Popen(command, cwd=cwd, stdin=slave, stdout=slave, stderr=slave,
-                                            start_new_session=True, env=env)
-        except BaseException:
-            os.close(self.fd)
-            raise
-        finally:
-            os.close(slave)
+            flags = (
+                getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0x200)
+                | getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
+            )
+            self.process = subprocess.Popen(
+                args, cwd=cwd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                creationflags=flags, env=env,
+            )
         threading.Thread(target=self._read, daemon=True, name="freehand-terminal").start()
 
     def _read(self) -> None:
         decoder = codecs.getincrementaldecoder("utf-8")("replace")
         try:
-            while True:
-                select.select([self.fd], [], [])
-                try:
-                    data = os.read(self.fd, 16384)
-                except BlockingIOError:
-                    continue
-                if not data:
-                    break
-                with self.lock:
-                    self.output += decoder.decode(data)
-                    cut = max(0, len(self.output) - 1_000_000)
-                    self.output = self.output[cut:]
-                    self.offset += cut
+            if self.fd is not None:
+                while True:
+                    select.select([self.fd], [], [])
+                    try:
+                        data = os.read(self.fd, 16384)
+                    except BlockingIOError:
+                        continue
+                    if not data:
+                        break
+                    with self.lock:
+                        self.output += decoder.decode(data)
+                        cut = max(0, len(self.output) - 1_000_000)
+                        self.output = self.output[cut:]
+                        self.offset += cut
+            else:
+                assert self.process.stdout is not None
+                while True:
+                    data = self.process.stdout.read1(16384)
+                    if not data:
+                        break
+                    with self.lock:
+                        self.output += decoder.decode(data)
+                        cut = max(0, len(self.output) - 1_000_000)
+                        self.output = self.output[cut:]
+                        self.offset += cut
         except OSError:
             pass
         finally:
             self.process.wait()
-            os.close(self.fd)
+            if self.fd is not None:
+                os.close(self.fd)
 
     def read(self, after: int = 0) -> dict[str, Any]:
         with self.lock:
@@ -76,6 +102,14 @@ class Terminal:
         data = text.encode()
         if len(data) > 65536:
             raise ValueError("Terminal input is limited to 64 KB.")
+        if self.fd is None:
+            assert self.process.stdin is not None
+            try:
+                self.process.stdin.write(data)
+                self.process.stdin.flush()
+            except OSError:
+                raise ValueError("This terminal has closed.") from None
+            return
         deadline = time.monotonic() + 2
         while data:
             if time.monotonic() >= deadline:
@@ -88,6 +122,8 @@ class Terminal:
                 raise ValueError("This terminal has closed.") from None
 
     def resize(self, rows: int, cols: int) -> None:
+        if self.fd is None:
+            return
         import fcntl
         import termios
         if self.process.poll() is None:
@@ -97,6 +133,14 @@ class Terminal:
 
     def close(self) -> None:
         if self.process.poll() is not None:
+            return
+        if self.fd is None:
+            from freehand.runtime.agent import _kill_process_tree
+            _kill_process_tree(self.process)
+            try:
+                self.process.wait(timeout=2)
+            except subprocess.TimeoutExpired:
+                pass
             return
         try:
             os.killpg(self.process.pid, signal.SIGHUP)

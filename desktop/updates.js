@@ -35,6 +35,7 @@ function installerNames(version, platform, arch, packageType) {
     if (packageType === "rpm") return [`freehand-desktop-${version}.x86_64.rpm`];
     return [`Freehand-${version}.AppImage`];
   }
+  if (platform === "win32" && arch === "x64") return [`Freehand-Setup-${version}.exe`];
   return [];
 }
 

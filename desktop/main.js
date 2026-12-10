@@ -18,7 +18,9 @@ const DEVELOPMENT = !app.isPackaged || Boolean(require("./package.json").freehan
 const SMOKE = process.env.FREEHAND_DESKTOP_SMOKE === "1";   // load the page, report, quit: for checking a build
 const recovery = require("./recovery");
 const { createNotices } = require("./notice");
-const INSTALL = "curl -LsSf https://raw.githubusercontent.com/microsoft/FreeHand/main/install.sh | sh";
+const INSTALL = process.platform === "win32"
+  ? "irm https://raw.githubusercontent.com/microsoft/FreeHand/main/install.ps1 | iex"
+  : "curl -LsSf https://raw.githubusercontent.com/microsoft/FreeHand/main/install.sh | sh";
 let win = null;
 let unseenTurns = 0;
 let serviceBin = null, restarting = null, serviceStale = false;
@@ -29,19 +31,19 @@ let allowedOrigin = null;                             // updated whenever keepSe
 // looked at too. FREEHAND_BIN names the command outright.
 function findFreehand() {
   if (process.env.FREEHAND_BIN) return process.env.FREEHAND_BIN;
+  const exe = process.platform === "win32" ? "freehand.exe" : "freehand";
   if (!app.isPackaged) {
-    const local = path.join(__dirname, "..", ".venv", process.platform === "win32" ? "Scripts" : "bin",
-      process.platform === "win32" ? "freehand.exe" : "freehand");
+    const local = path.join(__dirname, "..", ".venv", process.platform === "win32" ? "Scripts" : "bin", exe);
     try { fs.accessSync(local, fs.constants.X_OK); return local; } catch { /* use the installed CLI */ }
   }
-  const bundled = path.join(process.resourcesPath || __dirname, "freehand", "freehand");
+  const bundled = path.join(process.resourcesPath || __dirname, "freehand", exe);
   try { fs.accessSync(bundled, fs.constants.X_OK); return bundled; } catch { /* development checkout */ }
   const chosen = readState().cli;
   if (chosen) { try { fs.accessSync(chosen, fs.constants.X_OK); return chosen; } catch { /* moved */ } }
   const dirs = [...(process.env.PATH || "").split(path.delimiter), path.join(os.homedir(), ".local", "bin"),
                 "/opt/homebrew/bin", "/usr/local/bin"];
   for (const dir of dirs) {
-    const candidate = path.join(dir, "freehand");
+    const candidate = path.join(dir, exe);
     try {
       fs.accessSync(candidate, fs.constants.X_OK);
       return candidate;
@@ -91,7 +93,9 @@ const rememberFolder = (folder) => { if (folder === null || isFolder(folder)) re
 function startServer(bin) {
   return new Promise((resolve, reject) => {
     let out = "", err = "";
-    const run = spawn(bin, ["web", "--background"], { cwd: lastFolder(), stdio: ["ignore", "pipe", "pipe"] });
+    const run = spawn(bin, ["web", "--background"], {
+      cwd: lastFolder(), stdio: ["ignore", "pipe", "pipe"], windowsHide: true,
+    });
     const timer = setTimeout(() => { run.kill();
       reject(new Error("Local service startup timed out (45 seconds).")); }, 45000);
     run.on("error", (error) => { clearTimeout(timer); reject(error); });
@@ -409,7 +413,11 @@ async function launchWithRecovery() {
       buttons: ["Retry", "Choose CLI…", "Open data folder", "Installation help", "Quit"], defaultId: 0, cancelId: 4 });
     if (answer.response === 4) { app.quit(); return; }
     if (answer.response === 1) {
-      const chosen = await dialog.showOpenDialog({ title: "Choose the freehand executable", properties: ["openFile"] });
+      const chosen = await dialog.showOpenDialog({
+        title: "Choose the freehand executable",
+        properties: ["openFile"],
+        ...(process.platform === "win32" ? { filters: [{ name: "Executable", extensions: ["exe"] }] } : {}),
+      });
       if (!chosen.canceled && chosen.filePaths[0]) remember({ cli: chosen.filePaths[0] });
     }
     if (answer.response === 2) await shell.openPath(process.env.FREEHAND_HOME || path.join(os.homedir(), ".freehand"));

@@ -369,18 +369,37 @@ class Controller:
         """Whether another Freehand process runs a turn of this session now: it holds the session's lock. Looked at
         with a shared lock let go at once, and only when there is reason to (see watch), since the other process
         could not take the lock in the moment this one holds it."""
-        if fcntl is None or self.busy:
+        if self.busy:
+            return False
+        lock_file = self.agent.state_dir / "session.lock"
+        if fcntl is not None:
+            try:
+                fd = os.open(lock_file, os.O_RDONLY)
+            except OSError:
+                return False
+            try:
+                fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
+            except OSError:
+                return True
+            else:
+                fcntl.flock(fd, fcntl.LOCK_UN)
+                return False
+            finally:
+                os.close(fd)
+        try:
+            import msvcrt
+            fd = os.open(lock_file, os.O_RDWR)
+        except (ImportError, OSError):
             return False
         try:
-            fd = os.open(self.agent.state_dir / "session.lock", os.O_RDONLY)
-        except OSError:
-            return False
-        try:
-            fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
+            msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
         except OSError:
             return True
         else:
-            fcntl.flock(fd, fcntl.LOCK_UN)
+            try:
+                msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
+            except OSError:
+                pass
             return False
         finally:
             os.close(fd)

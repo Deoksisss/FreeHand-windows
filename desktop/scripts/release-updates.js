@@ -26,17 +26,19 @@ function assets(version) {
     `Freehand-${version}.dmg`, `Freehand-${version}-arm64.dmg`];
   const linux = [`Freehand-${version}.AppImage`, `freehand-desktop_${version}_amd64.deb`,
     `freehand-desktop-${version}.x86_64.rpm`];
-  return { mac, linux };
+  const win = [`Freehand-Setup-${version}.exe`];
+  return { mac, linux, win };
 }
 
 async function merge(input, output, { version, channel, macSigned }) {
   settings(version, channel, macSigned);
   if (fs.existsSync(output)) throw new Error("Output directory must not already exist");
-  const { mac, linux } = assets(version);
+  const { mac, linux, win } = assets(version);
   const sources = [
     ["Freehand-macos-15-intel", "latest-mac.yml", [mac[0], mac[2]]],
     ["Freehand-macos-15", "latest-mac.yml", [mac[1], mac[3]]],
     ["Freehand-ubuntu-24.04", "latest-linux.yml", linux],
+    ["Freehand-windows-latest", "latest.yml", win],
   ];
   const entries = new Map(), copies = new Map(), metadata = new Map();
   for (const [directory, manifest, expected] of sources) {
@@ -69,7 +71,7 @@ async function merge(input, output, { version, channel, macSigned }) {
   }
   fs.mkdirSync(output, { recursive: true });
   for (const [name, source] of copies) fs.copyFileSync(source, path.join(output, name));
-  for (const [manifest, names] of [["latest-mac.yml", mac], ["latest-linux.yml", linux]]) {
+  for (const [manifest, names] of [["latest-mac.yml", mac], ["latest-linux.yml", linux], ["latest.yml", win]]) {
     const original = metadata.get(manifest);
     const info = { version, files: names.map((name) => entries.get(name)), path: names[0],
       sha512: entries.get(names[0]).sha512, freehandUpdateChannel: channel,

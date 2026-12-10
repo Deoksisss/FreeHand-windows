@@ -395,7 +395,8 @@ class Stdio:
 
     def write(self) -> None:
         fd = sys.stdout.fileno()
-        os.set_blocking(fd, False)
+        if os.name != "nt":
+            os.set_blocking(fd, False)
         try:
             while not self.stopped.is_set():
                 try:
@@ -403,6 +404,10 @@ class Stdio:
                 except queue.Empty:
                     if self.done.is_set():
                         return
+                    continue
+                if os.name == "nt":
+                    while data and not self.stopped.is_set():
+                        data = data[os.write(fd, data):]
                     continue
                 deadline = time.monotonic() + self.STALL_S
                 while data and not self.stopped.is_set():
@@ -433,7 +438,7 @@ def run(overrides: dict[str, Any] | None = None) -> int:
     try:
         fd = sys.stdin.fileno()
         while not wire.stopped.is_set():
-            if not select.select([fd], [], [], .1)[0]:
+            if os.name != "nt" and not select.select([fd], [], [], .1)[0]:
                 continue
             chunk = os.read(fd, 65536)
             if not chunk:

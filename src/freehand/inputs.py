@@ -206,7 +206,7 @@ def find_images(text: str, cwd: Path, max_bytes: int = 4_000_000) -> tuple[list[
 
 def clipboard_image() -> bytes | None:
     """The image on the clipboard as PNG bytes, or None. macOS reads it with osascript (PNG, or TIFF converted with
-    sips); Linux with wl-paste on Wayland or xclip on X11."""
+    sips); Windows with PowerShell System.Windows.Forms; Linux with wl-paste on Wayland or xclip on X11."""
     try:
         if sys.platform == "darwin":
             with tempfile.TemporaryDirectory() as tmp:
@@ -223,6 +223,29 @@ def clipboard_image() -> bytes | None:
                             path = png
                         data = Path(path).read_bytes()
                         return data or None
+            return None
+        if sys.platform == "win32":
+            ps = shutil.which("powershell") or shutil.which("pwsh")
+            if ps:
+                with tempfile.TemporaryDirectory() as tmp:
+                    out = os.path.join(tmp, "clip.png")
+                    script = (
+                        "Add-Type -AssemblyName System.Windows.Forms,System.Drawing; "
+                        "$img = [System.Windows.Forms.Clipboard]::GetImage(); "
+                        "if ($img) { $ms = New-Object IO.MemoryStream; "
+                        "$img.Save($ms, [System.Drawing.Imaging.ImageFormat]::Png); "
+                        "[IO.File]::WriteAllBytes($env:FH_CLIP, $ms.ToArray()) }"
+                    )
+                    env = dict(os.environ, FH_CLIP=out)
+                    subprocess.run(
+                        [ps, "-NoProfile", "-STA", "-Command", script],
+                        capture_output=True,
+                        env=env,
+                        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000),
+                        timeout=5,
+                    )
+                    if os.path.exists(out) and os.path.getsize(out):
+                        return Path(out).read_bytes() or None
             return None
         if os.environ.get("WAYLAND_DISPLAY") and shutil.which("wl-paste"):
             types = subprocess.run(["wl-paste", "--list-types"], capture_output=True, text=True, timeout=5).stdout
@@ -255,8 +278,19 @@ def run_shell(command: str, cwd: Path, max_chars: int = 40000,
     """Run the person's own `!command` in their shell environment. Returns (exit code, output, middle-truncated).
     *started* is given the process, so that it can be stopped (the page's Esc); it runs in a group of its own, so
     stopping it stops what it started too. *output* gets the output as it comes, for the screen to show it live."""
-    proc = subprocess.Popen(["bash", "-lc", command], cwd=cwd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                            stdin=subprocess.DEVNULL, start_new_session=True)
+    from freehand.runtime.agent import _find_shell
+    shell, shell_args = _find_shell()
+    popen_kwargs: dict[str, Any] = {
+        "cwd": cwd,
+        "stdout": subprocess.PIPE,
+        "stderr": subprocess.STDOUT,
+        "stdin": subprocess.DEVNULL,
+    }
+    if os.name == "nt":
+        popen_kwargs["creationflags"] = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0x200)
+    else:
+        popen_kwargs["start_new_session"] = True
+    proc = subprocess.Popen([shell, *shell_args, command], **popen_kwargs)
     if started:
         started(proc)
     chunks = output if output is not None else []
@@ -282,6 +316,11 @@ def shown_so_far(chunks: list[bytes], limit: int = 200_000) -> str:
 
 
 def stop_shell(proc: Any) -> None:
+    if os.name == "nt":
+        from freehand.runtime.agent import _kill_process_tree
+        _kill_process_tree(proc)
+        proc.wait()
+        return
     import signal
     try:
         os.killpg(proc.pid, signal.SIGTERM)

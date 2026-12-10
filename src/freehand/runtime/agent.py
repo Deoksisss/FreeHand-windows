@@ -49,6 +49,10 @@ try:
     import fcntl
 except ImportError:
     fcntl = None  # type: ignore[assignment]
+try:
+    import msvcrt
+except ImportError:
+    msvcrt = None  # type: ignore[assignment]
 
 try:                                   # imported as freehand.runtime.agent
     from . import auth as _auth
@@ -73,6 +77,53 @@ image_mime = _providers.image_mime
 VERSION = "0.1.5"
 H = Path(os.environ.get("FREEHAND_SESSION", "/freehand"))
 RUNTIME_DIR = Path(__file__).resolve().parent
+
+
+def _find_shell() -> tuple[str, list[str]]:
+    if os.name != "nt":
+        return shutil.which("bash") or shutil.which("sh") or "bash", ["-lc"]
+    bash = shutil.which("bash")
+    # System32\bash.exe is the WSL launcher, which fails when no WSL distro is installed; prefer native Git Bash.
+    if bash and "system32" not in bash.lower():
+        return bash, ["-lc"]
+    for root in (
+        os.environ.get("ProgramFiles", r"C:\Program Files"),
+        os.environ.get("ProgramFiles(x86)", r"C:\Program Files (x86)"),
+        os.path.join(os.environ.get("LOCALAPPDATA", ""), "Programs"),
+    ):
+        if root:
+            candidate = os.path.join(root, "Git", "bin", "bash.exe")
+            if os.path.isfile(candidate):
+                return candidate, ["-lc"]
+    if bash:
+        return bash, ["-lc"]
+    for ps in ("pwsh", "powershell"):
+        found = shutil.which(ps)
+        if found:
+            return found, ["-NoProfile", "-Command"]
+    return os.environ.get("COMSPEC") or shutil.which("cmd") or "cmd.exe", ["/c"]
+
+
+def _kill_process_tree(proc: subprocess.Popen[Any]) -> None:
+    if os.name == "nt":
+        try:
+            subprocess.run(
+                ["taskkill", "/F", "/T", "/PID", str(proc.pid)],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000),
+                timeout=5,
+            )
+        except Exception:
+            try:
+                proc.kill()
+            except OSError:
+                pass
+        return
+    try:
+        os.killpg(proc.pid, signal.SIGKILL)
+    except (ProcessLookupError, PermissionError):
+        pass
 RETRY_DELAY_S = 0.2
 CONNECTION_RETRY_DELAY_S = 5.0
 NETWORK_ERRORS = (urllib.error.URLError, TimeoutError, ConnectionError, http.client.HTTPException, OSError)
@@ -803,10 +854,7 @@ class Agent:
             self._cancel.set()
             proc, resp, abort = self._proc, self._resp, self._abort
         if proc is not None:
-            try:
-                os.killpg(proc.pid, signal.SIGKILL)
-            except (ProcessLookupError, PermissionError):
-                pass
+            _kill_process_tree(proc)
         if abort is not None:
             try:
                 abort()
@@ -1522,37 +1570,38 @@ class Agent:
             if blocked:
                 return f"bash: blocked by hook: {blocked}"
         t1 = now()
-        shell = shutil.which("bash") or shutil.which("sh") or "bash"
+        shell, shell_args = _find_shell()
         with open(outfile, "wb") as f:
             f.write(f"$ {cmd}\n".encode())
             f.flush()
-            argv = [shell, "-lc", cmd]
-            p = subprocess.Popen(argv, cwd=cwd, stdout=f, stderr=subprocess.STDOUT,
-                                 stdin=subprocess.DEVNULL, start_new_session=True, env=env)
+            argv = [shell, *shell_args, cmd]
+            popen_kwargs: dict[str, Any] = {
+                "cwd": cwd,
+                "stdout": f,
+                "stderr": subprocess.STDOUT,
+                "stdin": subprocess.DEVNULL,
+                "env": env,
+            }
+            if os.name == "nt":
+                popen_kwargs["creationflags"] = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0x200)
+            else:
+                popen_kwargs["start_new_session"] = True
+            p = subprocess.Popen(argv, **popen_kwargs)
             with self._cancel_lock:
                 self._proc = p
                 cancelled = self._cancel.is_set()
             if cancelled:
-                try:
-                    os.killpg(p.pid, signal.SIGKILL)
-                except (ProcessLookupError, PermissionError):
-                    pass
+                _kill_process_tree(p)
             killed = False
             try:
                 rc = p.wait(timeout=timeout)
             except KeyboardInterrupt:          # the person interrupted: the command's own session never sees Ctrl-C
-                try:
-                    os.killpg(p.pid, signal.SIGKILL)
-                except ProcessLookupError:
-                    pass
+                _kill_process_tree(p)
                 p.wait()
                 raise
             except subprocess.TimeoutExpired:
                 killed = True
-                try:
-                    os.killpg(p.pid, signal.SIGKILL)
-                except ProcessLookupError:
-                    pass
+                _kill_process_tree(p)
                 rc = p.wait()
             finally:
                 with self._cancel_lock:
@@ -1584,19 +1633,38 @@ class Agent:
     @contextlib.contextmanager
     def _session_lock(self) -> Iterator[None]:
         """Advisory lock per session directory so two processes (e.g. CLI and Web) cannot corrupt one session."""
-        if fcntl is None:
+        if fcntl is None and msvcrt is None:
             yield
             return
         self.state_dir.mkdir(parents=True, exist_ok=True)
         with open(self.state_dir / "session.lock", "a+") as f:
-            try:
-                fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            except BlockingIOError:
-                raise SessionBusy(f"session {self.h.name} is already running in another Freehand process") from None
-            try:
-                yield
-            finally:
-                fcntl.flock(f, fcntl.LOCK_UN)
+            if fcntl is not None:
+                try:
+                    fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                except BlockingIOError:
+                    raise SessionBusy(f"session {self.h.name} is already running in another Freehand process") from None
+                try:
+                    yield
+                finally:
+                    fcntl.flock(f, fcntl.LOCK_UN)
+            else:
+                f.seek(0, os.SEEK_END)
+                if f.tell() == 0:
+                    f.write("0")
+                    f.flush()
+                f.seek(0)
+                try:
+                    msvcrt.locking(f.fileno(), msvcrt.LK_NBLCK, 1)
+                except OSError:
+                    raise SessionBusy(f"session {self.h.name} is already running in another Freehand process") from None
+                try:
+                    yield
+                finally:
+                    f.seek(0)
+                    try:
+                        msvcrt.locking(f.fileno(), msvcrt.LK_UNLCK, 1)
+                    except OSError:
+                        pass
 
     # ---- loop ----------------------------------------------------------------------------------------------------------- #
     def status_line(self) -> str:

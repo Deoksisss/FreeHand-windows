@@ -30,7 +30,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [macos-15, macos-15-intel, ubuntu-24.04]
+        os: [macos-15, macos-15-intel, ubuntu-24.04, windows-latest]
     runs-on: ${{ matrix.os }}
     env:
       RELEASE_CHANNEL: ${{ inputs.channel }}
@@ -92,6 +92,7 @@ jobs:
           echo "APPLE_API_KEY=$key" >> "$GITHUB_ENV"
       - name: Build self-contained CLI and installers
         working-directory: desktop
+        shell: bash
         # Signing material reaches only the macOS build step, never the dependency installs or the tests above.
         env:
           CSC_LINK: ${{ runner.os == 'macOS' && secrets.MAC_CSC_LINK || '' }}
@@ -127,6 +128,7 @@ jobs:
           name: Freehand-${{ matrix.os }}
           path: |
             desktop/dist/*.dmg
+            desktop/dist/*.exe
             desktop/dist/*.zip
             desktop/dist/*.AppImage
             desktop/dist/*.deb

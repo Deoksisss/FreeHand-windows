@@ -20,10 +20,14 @@ try:
     import fcntl
 except ImportError:
     fcntl = None  # type: ignore[assignment]
+try:
+    import msvcrt
+except ImportError:
+    msvcrt = None  # type: ignore[assignment]
 
 from freehand import modelmetadata
 from freehand.runtime import auth, providers
-from freehand.runtime.agent import DEFAULT_CONFIG, base_model
+from freehand.runtime.agent import DEFAULT_CONFIG, _find_shell, base_model
 
 PROMPT = Path(__file__).resolve().parent / "prompt.md"
 DEFAULT_MODEL = "gpt-6.1-sol"
@@ -220,13 +224,28 @@ def _settings_lock() -> Iterator[None]:
     home = auth.home()
     home.mkdir(parents=True, exist_ok=True)
     with open(home / "config.lock", "a+") as f:
+        locked_msvcrt = False
         if fcntl:
             fcntl.flock(f, fcntl.LOCK_EX)
+        elif msvcrt:
+            f.seek(0, os.SEEK_END)
+            if f.tell() == 0:
+                f.write("0")
+                f.flush()
+            f.seek(0)
+            msvcrt.locking(f.fileno(), msvcrt.LK_LOCK, 1)
+            locked_msvcrt = True
         try:
             yield
         finally:
             if fcntl:
                 fcntl.flock(f, fcntl.LOCK_UN)
+            elif locked_msvcrt and msvcrt:
+                f.seek(0)
+                try:
+                    msvcrt.locking(f.fileno(), msvcrt.LK_UNLCK, 1)
+                except OSError:
+                    pass
 
 
 def _atomic_write_json(path: Path, data: Any) -> None:
@@ -747,17 +766,40 @@ def fork(d: Path, items: list[dict[str, Any]] | None = None, messages: list[dict
 def trash(d: Path) -> Path:
     """Take a session out of every list by moving it to trash/ under Freehand's home (as the web's delete does):
     not deleted, so a mistake can be undone by moving it back. Refused while a turn runs in it elsewhere."""
-    import fcntl
     # Taken even when no turn has made the lock file yet (a branch that never ran), and held until the folder has
     # moved: a turn starting meanwhile in another Freehand is refused instead of writing into it.
     (d / ".state").mkdir(exist_ok=True)
     with open(d / ".state" / "session.lock", "a+") as f:
-        try:
-            fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError:
-            raise RuntimeError("the model is working in that session in another Freehand; stop it there "
-                               "first") from None
-        return _move_to_trash(d)
+        if fcntl is not None:
+            try:
+                fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                raise RuntimeError("the model is working in that session in another Freehand; stop it there "
+                                   "first") from None
+            try:
+                return _move_to_trash(d)
+            finally:
+                fcntl.flock(f, fcntl.LOCK_UN)
+        if msvcrt is not None:
+            f.seek(0, os.SEEK_END)
+            if f.tell() == 0:
+                f.write("0")
+                f.flush()
+            f.seek(0)
+            try:
+                msvcrt.locking(f.fileno(), msvcrt.LK_NBLCK, 1)
+            except OSError:
+                raise RuntimeError("the model is working in that session in another Freehand; stop it there "
+                                   "first") from None
+            try:
+                return _move_to_trash(d)
+            finally:
+                f.seek(0)
+                try:
+                    msvcrt.locking(f.fileno(), msvcrt.LK_UNLCK, 1)
+                except OSError:
+                    pass
+    return _move_to_trash(d)
 
 
 def _move_to_trash(d: Path) -> Path:
@@ -982,8 +1024,14 @@ def project_files(cwd: Path) -> list[Path]:
 def environment(cwd: Path) -> str:
     system = platform.system()
     os_name = f"macOS {platform.mac_ver()[0]}" if system == "Darwin" else f"{system} {platform.release()}"
-    shell = Path(os.environ.get("SHELL") or "sh").name
-    lines = [f"cwd: {cwd}", f"os: {os_name} ({platform.machine()})", f"shell: {shell} (commands run in bash -lc)",
+    if os.name == "nt":
+        found_shell, found_args = _find_shell()
+        shell = Path(os.environ.get("SHELL") or found_shell).name
+        shell_note = f"{Path(found_shell).name} {' '.join(found_args)}"
+    else:
+        shell = Path(os.environ.get("SHELL") or "sh").name
+        shell_note = "bash -lc"
+    lines = [f"cwd: {cwd}", f"os: {os_name} ({platform.machine()})", f"shell: {shell} (commands run in {shell_note})",
              f"date: {time.strftime('%Y-%m-%d')}"]
     root = git_root(cwd)
     if root:
