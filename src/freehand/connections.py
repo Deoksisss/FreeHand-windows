@@ -107,6 +107,8 @@ def credential(config: dict) -> dict:
         from freehand.runtime.agent import plan_signs
         if plan_signs(config):
             source = "sign-in" if auth.Store().has_login() else ""
+        elif prov.name == providers.GOOGLE and auth.Store().has_google_login():
+            source = "sign-in"
         elif os.environ.get(env):
             source = "environment"
         elif auth.Store().api_keys().get(env):
@@ -145,6 +147,8 @@ def overview() -> dict:
         {"id": "copilot", "name": "GitHub Copilot", "config": {"provider": providers.COPILOT, "auth": "auto"}},
         {"id": "chatgpt", "name": "ChatGPT sign-in", "config": {"provider": providers.RESPONSES,
          "auth": "chatgpt"}},
+        {"id": "google", "name": "Google sign-in", "config": {"provider": providers.GOOGLE,
+         "auth": "google"}, "signin": auth.google_problem() or ""},
         {"id": "ollama", "name": "Ollama (local)", "config": {"provider": providers.CHAT,
          "api_base": "http://localhost:11434/v1", "auth": "none"}},
         {"id": "lmstudio", "name": "LM Studio (local)", "config": {"provider": providers.CHAT,

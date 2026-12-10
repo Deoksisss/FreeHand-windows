@@ -499,12 +499,26 @@ class Hub:
             rows.append({"id": name, "label": label, "name": session.SERVICES[name]["label"], "present": bool(source),
                          "source": source, "detail": env, "provider": prov,
                          "primary": name in ("openai", "anthropic")})
-        google = auth.google_problem() is None                  # Vertex AI: the Google Cloud sign-in, no key
+        google = auth.google_problem() is None                  # Vertex AI / Google Account: Google sign-in, no key
+        g_acct = store.google_active() or {}
+        g_ready = store.has_google_login()
         for name, spec in session.SERVICES.items():
             if spec.get("auth") == "google":
-                rows.append({"id": name, "label": spec["label"], "name": spec["label"], "present": google,
-                             "source": "sign-in" if google else "", "detail": "Google Cloud sign-in",
-                             "provider": spec["provider"], "primary": False})
+                if name == "google":
+                    rows.append({
+                        "id": name,
+                        "label": spec["label"],
+                        "name": spec["label"],
+                        "present": g_ready,
+                        "source": "sign-in" if g_ready else "",
+                        "detail": str(g_acct.get("email") or "") if g_ready else "Google OAuth",
+                        "provider": spec["provider"],
+                        "primary": True,
+                    })
+                else:
+                    rows.append({"id": name, "label": spec["label"], "name": spec["label"], "present": google,
+                                 "source": "sign-in" if google else "", "detail": "Google Cloud sign-in",
+                                 "provider": spec["provider"], "primary": False})
         return rows
 
     @staticmethod
@@ -520,6 +534,8 @@ class Hub:
         base = str(s.get("api_base") or own).rstrip("/")
         if name == providers.COPILOT:
             return "copilot"
+        if name == providers.GOOGLE and base == own:
+            return "google"
         if name == providers.RESPONSES and base == own:
             return "chatgpt" if plan_signs(s) else "openai"
         return session.service_of(name, base)
@@ -566,6 +582,9 @@ class Hub:
         if service == "chatgpt":
             session.set_default_provider(providers.RESPONSES, self.preset(service))
             return
+        if service == "google":
+            session.set_default_provider(providers.GOOGLE, self.preset(service))
+            return
         if service not in KEYS:
             raise ApiError(400, f"Unknown service {service!r}.")
         session.set_default_provider(KEYS[service][1], self.preset(service))
@@ -576,6 +595,8 @@ class Hub:
         one provider, and auth says which of the two signs (without it the sign-in always would)."""
         if service == "chatgpt":
             return {"auth": "auto"}
+        if service == "google":
+            return {"auth": "google", "model": session.DEFAULT_MODELS[providers.GOOGLE]}
         if service == "openai":
             return {"auth": "api_key"}
         try:
@@ -593,10 +614,40 @@ class Hub:
                 copilot.invoke("logout")
             except copilot.CopilotError as exc:
                 raise ApiError(400, str(exc)) from None
+        elif service == "google":
+            auth.google_logout(store)
         elif service == "chatgpt":
             auth.logout(store)
         else:
             raise ApiError(400, "There is no such credential.")
+
+    def sign_in_google(self, client_id: str | None = None, client_secret: str | None = None) -> dict[str, Any]:
+        """Start the Google browser OAuth sign-in."""
+        state: dict[str, Any] = {"url": None, "error": None, "done": False, "service": "google"}
+        ready = threading.Event()
+
+        def opened(url: str) -> None:
+            state["url"] = url
+            ready.set()
+
+        def run() -> None:
+            try:
+                auth.google_login(
+                    auth.Store(),
+                    client_id=client_id,
+                    client_secret=client_secret,
+                    open_browser=opened,
+                    on_url=lambda text: None,
+                )
+                state["done"] = True
+            except Exception as exc:  # noqa: BLE001
+                state["error"] = str(exc) or exc.__class__.__name__
+            ready.set()
+
+        self.signin = state
+        threading.Thread(target=run, name="freehand-google-signin", daemon=True).start()
+        ready.wait(20)
+        return {k: state.get(k) for k in ("url", "error", "done", "code", "service")}
 
     def sign_in_copilot(self, allow_plaintext: bool = False) -> dict[str, Any]:
         from freehand.runtime import copilot
@@ -1153,6 +1204,11 @@ class Handler(BaseHTTPRequestHandler):
         if parts == ["api", "login"]:
             if data.get("service") == "chatgpt":
                 return {"signin": hub.sign_in()}
+            if data.get("service") == "google":
+                return {"signin": hub.sign_in_google(
+                    str(data["client_id"]) if data.get("client_id") else None,
+                    str(data["client_secret"]) if data.get("client_secret") else None,
+                )}
             if data.get("service") == "copilot":
                 return {"signin": hub.sign_in_copilot(data.get("allow_plaintext") is True)}
             hub.save_key(str(data.get("service")), str(data.get("key") or ""),

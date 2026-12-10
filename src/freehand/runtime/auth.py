@@ -17,6 +17,7 @@ import importlib.util
 import json
 import os
 import secrets
+import sys
 import threading
 import time
 import urllib.error
@@ -29,8 +30,13 @@ from typing import Any, Callable, Iterator
 
 try:
     import fcntl
-except ImportError:  # Windows: refreshes are not serialized across processes
+except ImportError:
     fcntl = None  # type: ignore[assignment]
+
+try:
+    import msvcrt
+except ImportError:
+    msvcrt = None  # type: ignore[assignment]
 
 try:
     from .. import __version__ as _version
@@ -76,7 +82,7 @@ def home() -> Path:
         _PRIVATE_HOMES.add(key)
         with contextlib.suppress(OSError):
             path.mkdir(parents=True, exist_ok=True, mode=0o700)
-            if path.stat().st_mode & 0o077 and path.stat().st_uid == os.getuid():
+            if hasattr(os, "getuid") and path.stat().st_mode & 0o077 and path.stat().st_uid == os.getuid():
                 path.chmod(0o700)
     return path
 
@@ -179,6 +185,80 @@ class Store:
         acct = self.active()
         return bool(acct and acct.get("refresh_token") and acct.get("plan_usage"))
 
+    def google_active(self) -> dict[str, Any] | None:
+        data = self.load()
+        accounts = data.get("google_accounts")
+        active = data.get("google_active")
+        if isinstance(accounts, dict) and isinstance(active, str) and active:
+            acct = accounts.get(active)
+            return acct if isinstance(acct, dict) else None
+        return None
+
+    def has_google_login(self) -> bool:
+        acct = self.google_active()
+        if not acct:
+            return False
+        return bool(
+            acct.get("refresh_token")
+            or (acct.get("access_token") and float(acct.get("expires_at") or 0) > time.time())
+        )
+
+    def google_project(self) -> str | None:
+        acct = self.google_active()
+        proj = acct.get("project") if acct else None
+        return proj if isinstance(proj, str) and proj else None
+
+    def google_access_token(self, force_refresh: bool = False, timeout: float = 60) -> str:
+        """A valid Google OAuth access token for the active Google account, refreshing if needed."""
+        acct = self.google_active()
+        if not acct or (not acct.get("refresh_token") and not acct.get("access_token")):
+            raise NeedLogin("not signed in with Google; run `freehand login google`")
+        if not force_refresh and float(acct.get("expires_at") or 0) - REFRESH_MARGIN_S > time.time():
+            return str(acct["access_token"])
+        if not acct.get("refresh_token"):
+            raise NeedLogin("the Google sign-in has expired; run `freehand login google`")
+        seen = acct.get("access_token")
+        with self._locked():
+            data = self.load()
+            accounts = data.get("google_accounts") if isinstance(data.get("google_accounts"), dict) else {}
+            active = data.get("google_active")
+            acct = accounts.get(active) if isinstance(active, str) and active else None
+            if not acct or not acct.get("refresh_token"):
+                raise NeedLogin("not signed in with Google; run `freehand login google`")
+            fresh = float(acct.get("expires_at") or 0) - REFRESH_MARGIN_S > time.time()
+            if fresh and (not force_refresh or acct.get("access_token") != seen):
+                return str(acct["access_token"])
+            oauth_cfg = data.get("google_oauth") if isinstance(data.get("google_oauth"), dict) else {}
+            cid = acct.get("client_id") or oauth_cfg.get("client_id") or os.environ.get(GOOGLE_CLIENT_ID_ENV)
+            csec = acct.get("client_secret") or oauth_cfg.get("client_secret") or os.environ.get(
+                GOOGLE_CLIENT_SECRET_ENV
+            )
+            if not cid:
+                raise NeedLogin("missing Google OAuth client ID; run `freehand login google`")
+            fields: dict[str, str] = {
+                "grant_type": "refresh_token",
+                "client_id": str(cid),
+                "refresh_token": str(acct["refresh_token"]),
+            }
+            if csec:
+                fields["client_secret"] = str(csec)
+            try:
+                token = post_form(GOOGLE_TOKEN_ENDPOINT, fields, timeout=timeout)
+            except urllib.error.HTTPError as exc:
+                code = error_code(exc.read().decode("utf-8", "replace"))
+                if code in ("invalid_grant", "unauthorized_client", "invalid_client"):
+                    _clear_tokens(acct)
+                    self.save(data)
+                    raise NeedLogin(
+                        f"the Google sign-in is no longer valid ({code}); run `freehand login google`"
+                    ) from None
+                raise AuthError(f"Google token refresh failed (HTTP {exc.code}, {code or 'no error code'})") from None
+            except (urllib.error.URLError, TimeoutError, ConnectionError, ValueError) as exc:
+                raise AuthError(f"Google token refresh failed ({exc.__class__.__name__})") from None
+            _apply_google_token_response(acct, token)
+            self.save(data)
+            return str(acct["access_token"])
+
     def api_keys(self) -> dict[str, str]:
         """API keys saved with `freehand login <provider>`, each under the name of the environment variable it
         stands in for (OPENAI_API_KEY, ANTHROPIC_API_KEY, ...)."""
@@ -207,14 +287,21 @@ class Store:
     def _locked(self) -> Iterator[None]:
         """Serialize refreshes across processes: refresh tokens rotate, and a race invalidates one of them."""
         self.root.mkdir(parents=True, exist_ok=True, mode=0o700)
-        with open(self.root / "auth.lock", "a") as f:
+        with open(self.root / "auth.lock", "a+") as f:
             if fcntl:
                 fcntl.flock(f, fcntl.LOCK_EX)
+            elif msvcrt:
+                f.seek(0)
+                msvcrt.locking(f.fileno(), msvcrt.LK_LOCK, 1)
             try:
                 yield
             finally:
                 if fcntl:
                     fcntl.flock(f, fcntl.LOCK_UN)
+                elif msvcrt:
+                    f.seek(0)
+                    with contextlib.suppress(OSError):
+                        msvcrt.locking(f.fileno(), msvcrt.LK_UNLCK, 1)
 
     def access_token(self, force_refresh: bool = False, timeout: float = 60) -> str:
         """A valid access token for the active account, refreshing it when it is near expiry (or when forced)."""
@@ -449,13 +536,186 @@ def list_models(token: str, api_base: str = RESOURCE, timeout: float = 5) -> lis
     return [{"slug": m.get("id"), "name": m.get("id")} for m in data.get("data") or [] if m.get("id")]
 
 
-# ---- Google Cloud (Vertex AI) -------------------------------------------------------------------------------------- #
-# Vertex AI takes no API key: requests carry an access token from the person's Google sign-in (Application Default
-# Credentials: `gcloud auth application-default login`, a service account's file, or the metadata server of a Google
-# machine). Google's own library reads and refreshes it; it is an optional dependency, imported only here, so that
-# this module still imports with nothing but the standard library.
+# ---- Google Account (OAuth 2.0 + PKCE) & Google Cloud (Vertex AI) -------------------------------------------------- #
+GOOGLE_AUTH_ENDPOINT = "https://accounts.google.com/o/oauth2/v2/auth"
+GOOGLE_TOKEN_ENDPOINT = "https://oauth2.googleapis.com/token"
+GOOGLE_REVOKE_ENDPOINT = "https://oauth2.googleapis.com/revoke"
+GOOGLE_USERINFO_ENDPOINT = "https://openidconnect.googleapis.com/v1/userinfo"
+GOOGLE_OAUTH_SCOPES = ("openid", "email", "https://www.googleapis.com/auth/cloud-platform")
+GOOGLE_CLIENT_ID_ENV = "FREEHAND_GOOGLE_CLIENT_ID"
+GOOGLE_CLIENT_SECRET_ENV = "FREEHAND_GOOGLE_CLIENT_SECRET"
+
+
+def _apply_google_token_response(acct: dict[str, Any], token: dict[str, Any]) -> None:
+    if not token.get("access_token"):
+        raise AuthError("Google token response is missing access_token")
+    expires_in = float(token.get("expires_in") or 3600)
+    acct.update(
+        access_token=token["access_token"],
+        token_type=token.get("token_type") or "Bearer",
+        expires_at=time.time() + expires_in,
+        saved_at=time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+    )
+    if token.get("refresh_token"):
+        acct["refresh_token"] = token["refresh_token"]
+    if token.get("scope"):
+        acct["scopes"] = str(token["scope"]).split()
+    if token.get("id_token"):
+        acct["id_token"] = token["id_token"]
+
+
+def google_login(
+    store: Store,
+    *,
+    client_id: str | None = None,
+    client_secret: str | None = None,
+    new_account: bool = False,
+    timeout: float = 300,
+    open_browser: Callable[[str], Any] | None = None,
+    on_url: Callable[[str], None] | None = None,
+    project: str | None = None,
+) -> tuple[dict[str, Any], bool]:
+    """Sign in with a Google account via browser OAuth 2.0 + PKCE.
+
+    Returns (account, is_first_login_for_this_subject)."""
+    data = store.load()
+    oauth_cfg = data.get("google_oauth") if isinstance(data.get("google_oauth"), dict) else {}
+    existing = None if new_account else store.google_active()
+    cid = (
+        (client_id or "").strip()
+        or os.environ.get(GOOGLE_CLIENT_ID_ENV, "").strip()
+        or (existing or {}).get("client_id")
+        or oauth_cfg.get("client_id")
+    )
+    csec = (
+        (client_secret or "").strip()
+        or os.environ.get(GOOGLE_CLIENT_SECRET_ENV, "").strip()
+        or (existing or {}).get("client_secret")
+        or oauth_cfg.get("client_secret")
+    )
+    if not cid:
+        raise AuthError(
+            "Google sign-in requires an OAuth client ID (pass --client-id or set FREEHAND_GOOGLE_CLIENT_ID)."
+        )
+    notify = on_url or (lambda msg: print(msg, file=sys.stderr, flush=True))
+    verifier = b64url(secrets.token_bytes(32))
+    challenge = b64url(hashlib.sha256(verifier.encode()).digest())
+    state = secrets.token_urlsafe(24)
+    cb = _Callback(state, 0)
+    try:
+        params: dict[str, str] = {
+            "client_id": str(cid),
+            "redirect_uri": cb.redirect_uri,
+            "response_type": "code",
+            "scope": " ".join(GOOGLE_OAUTH_SCOPES),
+            "code_challenge": challenge,
+            "code_challenge_method": "S256",
+            "state": state,
+            "access_type": "offline",
+            "prompt": "consent" if (new_account or not existing) else "select_account",
+        }
+        if existing and existing.get("email"):
+            params["login_hint"] = str(existing["email"])
+        url = f"{GOOGLE_AUTH_ENDPOINT}?{urllib.parse.urlencode(params)}"
+        notify(f"Continue with Google in your browser. If it does not open, visit:\n{url}")
+        if open_browser is None:
+            import webbrowser
+            open_browser = webbrowser.open
+        open_browser(url)
+        if not cb.done.wait(timeout):
+            raise AuthError("timed out waiting for the Google browser sign-in")
+        result = cb.result
+    finally:
+        cb.close()
+    if result.get("error"):
+        raise AuthError(f"Google sign-in was not completed ({result['error']})")
+    if not result.get("code"):
+        raise AuthError("Google sign-in did not return an authorization code")
+    fields: dict[str, str] = {
+        "grant_type": "authorization_code",
+        "client_id": str(cid),
+        "code": str(result["code"]),
+        "code_verifier": verifier,
+        "redirect_uri": cb.redirect_uri,
+    }
+    if csec:
+        fields["client_secret"] = str(csec)
+    try:
+        token = post_form(GOOGLE_TOKEN_ENDPOINT, fields)
+    except urllib.error.HTTPError as exc:
+        code = error_code(exc.read().decode("utf-8", "replace"))
+        raise AuthError(
+            f"Google code exchange failed (HTTP {exc.code}, {code or 'no error code'}); run `freehand login google` again"
+        ) from None
+    except (urllib.error.URLError, TimeoutError, ConnectionError, ValueError) as exc:
+        raise AuthError(f"Google code exchange failed ({exc.__class__.__name__})") from None
+    if not token.get("access_token"):
+        raise AuthError("Google token response did not contain an access token")
+    claims: dict[str, Any] = {}
+    if token.get("id_token"):
+        with contextlib.suppress(AuthError):
+            claims = jwt_claims(str(token["id_token"]))
+    if not claims.get("sub") and token.get("access_token"):
+        with contextlib.suppress(urllib.error.URLError, ValueError, AuthError):
+            claims = get_json(GOOGLE_USERINFO_ENDPOINT, str(token["access_token"]))
+    sub = str(claims.get("sub") or claims.get("email") or "google-user")
+    with store._locked():
+        data = store.load()
+        accounts = data.get("google_accounts")
+        if not isinstance(accounts, dict):
+            accounts = {}
+            data["google_accounts"] = accounts
+        acct = accounts.get(sub) if isinstance(accounts.get(sub), dict) else {}
+        first = not acct.get("subject")
+        acct.update(subject=sub, email=claims.get("email"), client_id=str(cid))
+        if csec:
+            acct["client_secret"] = str(csec)
+        if project:
+            acct["project"] = project
+        _apply_google_token_response(acct, token)
+        accounts[sub] = acct
+        data["google_active"] = sub
+        oauth_saved: dict[str, Any] = {"client_id": str(cid)}
+        if csec:
+            oauth_saved["client_secret"] = str(csec)
+        data["google_oauth"] = oauth_saved
+        store.save(data)
+    return acct, first
+
+
+def google_logout(store: Store) -> bool:
+    """Revoke the active Google account's refresh/access token and clear stored tokens."""
+    with store._locked():
+        data = store.load()
+        accounts = data.get("google_accounts")
+        active = data.get("google_active")
+        acct = accounts.get(active) if isinstance(accounts, dict) and isinstance(active, str) and active else None
+        if not acct or (not acct.get("refresh_token") and not acct.get("access_token")):
+            return True
+        tok = str(acct.get("refresh_token") or acct.get("access_token"))
+        revoked = False
+        for attempt in range(3):
+            try:
+                post_form(GOOGLE_REVOKE_ENDPOINT, {"token": tok})
+                revoked = True
+                break
+            except urllib.error.HTTPError as exc:
+                if exc.code < 500:
+                    break
+            except (urllib.error.URLError, TimeoutError, ConnectionError, ValueError):
+                pass
+            time.sleep(1.0 * (attempt + 1))
+        _clear_tokens(acct)
+        store.save(data)
+        return revoked
+
+
+# Vertex AI takes no API key: requests carry an access token from either Freehand's Google sign-in or Application
+# Default Credentials (`gcloud auth application-default login`, a service account's file, or the metadata server of a
+# Google machine). Google's own library reads and refreshes ADC; it is an optional dependency, imported only here, so
+# that this module still imports with nothing but the standard library.
 GOOGLE_INSTALL = "Vertex AI needs Google's sign-in library: pip install 'freehand-ai[vertex]'"
-GOOGLE_LOGIN = "Not signed in to Google Cloud. Run `gcloud auth application-default login`."
+GOOGLE_LOGIN = "Not signed in to Google Cloud. Run `freehand login google` or `gcloud auth application-default login`."
 GOOGLE_SCOPES = ("https://www.googleapis.com/auth/cloud-platform",)
 _google: dict[str, Any] = {}
 _google_lock = threading.Lock()
@@ -486,6 +746,8 @@ def google_installed() -> bool:
 def google_problem() -> str | None:
     """Why there is no Google sign-in to use, in words for the person; None when there seems to be one. Reads files
     only: whether the sign-in still works is learned when a token is asked for."""
+    if Store().has_google_login():
+        return None
     if not google_installed():
         return GOOGLE_INSTALL
     if os.environ.get("GOOGLE_APPLICATION_CREDENTIALS") and not google_credentials_file().is_file():
@@ -497,6 +759,9 @@ def google_token(force_refresh: bool = False) -> str:
     """An access token from the Google sign-in, refreshed when it is about to expire (they last an hour) or when
     *force_refresh* (the service refused the last one). NeedLogin when there is none to use; AuthError when Google
     could not be reached, which is worth retrying."""
+    store = Store()
+    if store.has_google_login():
+        return store.google_access_token(force_refresh=force_refresh)
     try:
         import google.auth
         import google.auth.exceptions

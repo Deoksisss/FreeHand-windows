@@ -1156,6 +1156,8 @@ class Agent:
             key = _providers.api_key(_providers.key_env(self.cfg, self.provider))
             if key:
                 return key, "api_key"
+        if mode == "auto" and self.provider.name == _providers.GOOGLE and _auth.Store().has_google_login():
+            return _auth.google_token(force_refresh), "google"
         return None, "none"
 
     def _retry_limit(self, key: str) -> int:

@@ -1434,6 +1434,17 @@
               "用你的 ChatGPT 订阅登录后即可使用。"), button(tr("Sign in with ChatGPT", "使用 ChatGPT 登录"),
               () => signIn(() => request("connections").then((d) => { data = d; if (active(body)) draw(); })), "ink"));
           }
+          if (p.config.provider === "google") {
+            if (p.credential?.ready) {
+              return sub(tr("Google Account", "Google 账号"),
+                tr("Signed in with your Google account.", "已用 Google 账号登录。"));
+            }
+            return sub(tr("Google Account", "Google 账号"),
+              tr("Sign in with Google to use Gemini models.", "使用 Google 账号登录后即可使用 Gemini 模型。"),
+              button(tr("Sign in with Google", "使用 Google 登录"),
+                () => signIn(() => request("connections").then((d) => { data = d; if (active(body)) draw(); }),
+                  "google"), "ink"));
+          }
           // Vertex AI: Google's own tools keep the sign-in; there is no key to paste here
           if (p.config.auth === "google") return sub(tr("Google Cloud sign-in", "Google Cloud 登录"),
             p.credential?.ready ? tr("Found on this computer.", "已在本机找到。")
@@ -1847,6 +1858,11 @@
           nodes.push(actions(tr("Opens ChatGPT in your browser to sign in.", "将在浏览器中打开 ChatGPT 登录。"),
             button(ready ? tr("Add", "添加") : tr("Sign in with ChatGPT", "使用 ChatGPT 登录"),
               () => ready ? create() : signIn(create), "ink")));
+        } else if (preset.id === "google") {
+          const ready = data.items.some((p) => p.config.provider === "google" && p.credential?.ready);
+          nodes.push(actions(tr("Opens Google in your browser to sign in.", "将在浏览器中打开 Google 登录。"),
+            button(ready ? tr("Add", "添加") : tr("Sign in with Google", "使用 Google 登录"),
+              () => ready ? create() : signIn(create, "google"), "ink")));
         } else nodes.push(actions("", button(tr("Add connection", "添加连接"), create, "ink")));
         return nodes;
       };

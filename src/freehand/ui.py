@@ -225,7 +225,7 @@ def key_text(env: str) -> str:
         env and providers.api_key(env) else ""
 
 
-PLAN_SERVICES = ("ChatGPT plan", "GitHub Copilot")      # subscriptions: paid by the month, not by the token
+PLAN_SERVICES = ("ChatGPT plan", "GitHub Copilot", "Google account")
 
 
 def service_text(cfg: dict[str, Any], kind: str = "") -> str:
@@ -239,6 +239,8 @@ def service_text(cfg: dict[str, Any], kind: str = "") -> str:
         own = ""
     if provider == providers.COPILOT:
         return "GitHub Copilot"
+    if provider == providers.GOOGLE:
+        return "Google account" if (kind == "google" or (not kind and auth.Store().has_google_login())) else "Google Gemini API"
     if base and own and base != own:
         # a server of the person's own is one service whichever API it is spoken to in: a gateway that serves GPT
         # and Claude is not three
@@ -274,6 +276,12 @@ def plan_text(agent: Agent) -> str:
                 else "Anthropic API · no key: freehand login anthropic")
     if provider == providers.COPILOT:
         return "Using GitHub Copilot subscription (official SDK)"
+    if provider == providers.GOOGLE:
+        kind = agent.meta.get("auth") or ""
+        if kind == "google" or (not kind and auth.Store().has_google_login()):
+            return "Using Google account"
+        key = key_text(env)
+        return f"Google Gemini API{via} · {key}" if key else "Google Gemini API · no sign-in: freehand login google"
     if provider == "openai-chat":
         return f"{agent.cfg.get('api_base') or 'set api_base'} · {key_text(env) or 'no API key'}"
     kind = agent.meta.get("auth") or ""

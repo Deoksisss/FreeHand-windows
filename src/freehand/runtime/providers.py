@@ -47,6 +47,7 @@ except ImportError:                    # run as a script (container mode)
     from calltrace import mark_cache_points  # noqa: E402
 
 COPILOT = "copilot"
+GOOGLE = "google"
 RESPONSES, ANTHROPIC, CHAT = "openai-responses", "anthropic", "openai-chat"
 
 
@@ -1677,11 +1678,308 @@ class Copilot(Chat):
             agent._resp = None
 
 
-PROVIDERS = {RESPONSES: Responses, CHAT: Chat, ANTHROPIC: Anthropic, COPILOT: Copilot}
+class Google:
+    """Google Gemini through the native Generative Language API (v1beta streamGenerateContent?alt=sse).
+
+    Supports both Google Account OAuth (Bearer token) and GEMINI_API_KEY (x-goog-api-key)."""
+
+    name = GOOGLE
+    api_base = "https://generativelanguage.googleapis.com/v1beta"
+    api_key_env = "GEMINI_API_KEY"
+    image_part = "an inline_data part"
+
+    def user(self, parts: list[dict[str, Any]]) -> dict[str, Any]:
+        out: list[dict[str, Any]] = []
+        for p in parts:
+            if p.get("type") == "input_image":
+                data = _data_url(str(p.get("image_url", "")))
+                if data:
+                    out.append({"inline_data": {"mime_type": data[0], "data": data[1]}})
+                else:
+                    out.append({"text": "[harness] image not sent: only inline data URLs are supported."})
+            else:
+                out.append({"text": p.get("text", "")})
+        return {"role": "user", "parts": out or [{"text": ""}]}
+
+    def note(self, text: str) -> dict[str, Any]:
+        return {"role": "user", "parts": [{"text": text}]}
+
+    def add_note(self, agent: Any, text: str) -> None:
+        agent.items.append(self.note(text))
+
+    def tool_result(self, call_id: str, output: str) -> dict[str, Any]:
+        return {
+            "role": "user",
+            "parts": [{"functionResponse": {"name": "", "response": {"output": output}}, "_call_id": call_id}],
+        }
+
+    def open_calls(self, items: list[dict[str, Any]]) -> list[str]:
+        answered: set[str] = set()
+        for it in items:
+            if it.get("role") == "user":
+                for p in it.get("parts") or []:
+                    if isinstance(p, dict) and "functionResponse" in p:
+                        cid = p.get("_call_id") or (p.get("functionResponse") or {}).get("id")
+                        if cid:
+                            answered.add(str(cid))
+        out: list[str] = []
+        for it in items:
+            if it.get("role") == "model":
+                for p in it.get("parts") or []:
+                    if isinstance(p, dict) and "functionCall" in p:
+                        cid = p.get("_call_id") or (p.get("functionCall") or {}).get("id")
+                        if cid and str(cid) not in answered:
+                            out.append(str(cid))
+        return out
+
+    def pair_calls(self, items: list[dict[str, Any]], text: str) -> int:
+        missing = set(self.open_calls(items))
+        added = 0
+        i = 0
+        while i < len(items):
+            if items[i].get("role") == "model":
+                new_parts = []
+                for p in items[i].get("parts") or []:
+                    if isinstance(p, dict) and "functionCall" in p:
+                        fc = p["functionCall"] or {}
+                        cid = p.get("_call_id") or fc.get("id")
+                        if cid and str(cid) in missing:
+                            new_parts.append({
+                                "functionResponse": {"name": fc.get("name") or "", "response": {"output": text}},
+                                "_call_id": str(cid),
+                            })
+                if new_parts:
+                    items.insert(i + 1, {"role": "user", "parts": new_parts})
+                    added += len(new_parts)
+                    i += 1
+            i += 1
+        return added
+
+    def digest(
+        self, resp: dict[str, Any], keep_reasoning: bool = True
+    ) -> tuple[list[dict[str, Any]], list[dict[str, Any]], str]:
+        msg = dict(resp.get("output") or {"role": "model", "parts": []})
+        parts = list(msg.get("parts") or [])
+        if not keep_reasoning:
+            kept = []
+            for p in parts:
+                if isinstance(p, dict) and p.get("thought"):
+                    continue
+                if isinstance(p, dict) and "thoughtSignature" in p:
+                    p = {k: v for k, v in p.items() if k != "thoughtSignature"}
+                kept.append(p)
+            parts = kept
+        msg["parts"] = parts
+        calls: list[dict[str, Any]] = []
+        texts: list[str] = []
+        for n, p in enumerate(parts):
+            if not isinstance(p, dict):
+                continue
+            if "functionCall" in p:
+                fc = p["functionCall"] or {}
+                cid = str(p.get("_call_id") or fc.get("id") or f"call_{n}")
+                calls.append({
+                    "call_id": cid,
+                    "name": fc.get("name") or "",
+                    "arguments": json.dumps(fc.get("args") or {}),
+                })
+            elif "text" in p and not p.get("thought"):
+                texts.append(str(p.get("text") or ""))
+        return [msg], calls, "".join(texts)
+
+    def strip_images(self, items: list[dict[str, Any]]) -> int:
+        removed = 0
+        for it in items:
+            parts = it.get("parts")
+            if isinstance(parts, list):
+                new = []
+                for p in parts:
+                    if isinstance(p, dict) and ("inline_data" in p or "file_data" in p):
+                        removed += 1
+                        new.append({"text": IMAGE_REMOVED})
+                    else:
+                        new.append(p)
+                it["parts"] = new
+        return removed
+
+    def strip_reasoning(self, items: list[dict[str, Any]]) -> int:
+        removed = 0
+        for it in items:
+            parts = it.get("parts")
+            if isinstance(parts, list):
+                new = []
+                for p in parts:
+                    if isinstance(p, dict) and p.get("thought"):
+                        removed += 1
+                        continue
+                    if isinstance(p, dict) and "thoughtSignature" in p:
+                        removed += 1
+                        p = {k: v for k, v in p.items() if k != "thoughtSignature"}
+                    new.append(p)
+                it["parts"] = new
+        return removed
+
+    def tools(self, specs: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        if not specs:
+            return []
+        return [{"functionDeclarations": [
+            {"name": t["name"], "description": t["description"], "parameters": t["parameters"]}
+            for t in specs
+        ]}]
+
+    @staticmethod
+    def usage(raw: dict[str, Any] | None) -> dict[str, Any]:
+        u = raw or {}
+        inp = int(u.get("promptTokenCount") or 0)
+        cached = int(u.get("cachedContentTokenCount") or 0)
+        out = int(u.get("candidatesTokenCount") or 0) + int(u.get("thoughtsTokenCount") or 0)
+        return {"input_tokens": inp, "input_tokens_details": {"cached_tokens": cached}, "output_tokens": out}
+
+    def body(self, agent: Any) -> dict[str, Any]:
+        id_to_name: dict[str, str] = {}
+        for it in agent.items:
+            if it.get("role") == "model":
+                for p in it.get("parts") or []:
+                    if isinstance(p, dict) and "functionCall" in p:
+                        fc = p["functionCall"] or {}
+                        cid = p.get("_call_id") or fc.get("id")
+                        if cid and fc.get("name"):
+                            id_to_name[str(cid)] = str(fc["name"])
+        contents: list[dict[str, Any]] = []
+        for it in agent.items:
+            role = it.get("role")
+            if role not in ("user", "model"):
+                continue
+            wire_parts: list[dict[str, Any]] = []
+            for p in it.get("parts") or []:
+                if not isinstance(p, dict):
+                    continue
+                if "functionResponse" in p:
+                    fr = dict(p["functionResponse"] or {})
+                    cid = p.get("_call_id") or fr.get("id")
+                    if not fr.get("name") and cid:
+                        fr["name"] = id_to_name.get(str(cid), "tool")
+                    wp = {k: v for k, v in p.items() if not k.startswith("_")}
+                    wp["functionResponse"] = fr
+                    wire_parts.append(wp)
+                else:
+                    wire_parts.append({k: v for k, v in p.items() if not k.startswith("_")})
+            if not wire_parts:
+                continue
+            if contents and contents[-1]["role"] == role:
+                contents[-1]["parts"].extend(wire_parts)
+            else:
+                contents.append({"role": role, "parts": wire_parts})
+        body: dict[str, Any] = {"contents": contents}
+        if agent.system:
+            body["system_instruction"] = {"parts": [{"text": agent.system}]}
+        tools = self.tools(agent.tool_specs)
+        if tools:
+            body["tools"] = tools
+        effort = agent.cfg.get("reasoning_effort")
+        if effort in ("low", "medium", "high", "xhigh"):
+            body["generationConfig"] = {"thinkingConfig": {"includeThoughts": True}}
+        return body
+
+    def send(self, agent: Any, token: str | None, kind: str = "api_key") -> dict[str, Any]:
+        cfg = agent.cfg
+        base = str(cfg.get("api_base") or self.api_base).rstrip("/")
+        model_name = str(cfg.get("model") or "")
+        url = f"{base}/models/{urllib.parse.quote(model_name, safe='')}:streamGenerateContent?alt=sse"
+        headers: dict[str, str] = {"Content-Type": "application/json", "Accept": "text/event-stream"}
+        if token:
+            if kind == "google":
+                headers["Authorization"] = f"Bearer {token}"
+                project = cfg.get("google_project") or _auth.Store().google_project()
+                if project:
+                    headers["x-goog-user-project"] = str(project)
+            else:
+                headers["x-goog-api-key"] = token
+        payload = json.dumps(self.body(agent)).encode("utf-8")
+        req = urllib.request.Request(url, data=payload, method="POST", headers=headers)
+        timeout = float(cfg.get("request_timeout_s") or 300)
+        parts: list[dict[str, Any]] = []
+        usage_meta: dict[str, Any] = {}
+        finish: str | None = None
+        model_ver = model_name
+        started_reasoning = False
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                agent._set_resp(resp)
+                for _, data in iter_sse(resp):
+                    agent._check_cancel()
+                    try:
+                        chunk = json.loads(data)
+                    except json.JSONDecodeError:
+                        continue
+                    if chunk.get("error"):
+                        err = chunk["error"] if isinstance(chunk["error"], dict) else {"message": str(chunk["error"])}
+                        raise StreamFailure(str(err.get("status") or err.get("code") or "error"), json.dumps({"error": err}))
+                    model_ver = chunk.get("modelVersion") or model_ver
+                    if chunk.get("usageMetadata"):
+                        usage_meta = chunk["usageMetadata"]
+                    for cand in chunk.get("candidates") or []:
+                        finish = cand.get("finishReason") or finish
+                        content = cand.get("content") or {}
+                        for p in content.get("parts") or []:
+                            if not isinstance(p, dict):
+                                continue
+                            if p.get("thought") and "text" in p:
+                                piece = str(p.get("text") or "")
+                                if not started_reasoning:
+                                    started_reasoning = True
+                                    agent._on_stream("response.reasoning_summary_part.added", {})
+                                agent._on_stream("response.reasoning_summary_text.delta", {"delta": piece})
+                                if (parts and parts[-1].get("thought") and "text" in parts[-1]
+                                        and "thoughtSignature" not in p):
+                                    parts[-1]["text"] += piece
+                                else:
+                                    parts.append(dict(p))
+                            elif "text" in p:
+                                piece = str(p.get("text") or "")
+                                if piece:
+                                    agent._on_stream("response.output_text.delta", {"delta": piece})
+                                if (parts and "text" in parts[-1] and not parts[-1].get("thought")
+                                        and "thoughtSignature" not in p and "thoughtSignature" not in parts[-1]):
+                                    parts[-1]["text"] += piece
+                                else:
+                                    parts.append(dict(p))
+                            elif "functionCall" in p:
+                                fc = dict(p["functionCall"] or {})
+                                cid = str(fc.get("id") or f"call_{len(parts)}")
+                                entry = dict(p)
+                                entry["functionCall"] = fc
+                                entry["_call_id"] = cid
+                                parts.append(entry)
+        finally:
+            agent._set_resp(None)
+        if finish is None and not parts:
+            raise StreamInterrupted("the stream ended before any response")
+        if started_reasoning:
+            agent._on_stream("response.reasoning_summary_part.done", {})
+        agent._on_stream("response.output_item.done", {})
+        agent._on_stream("response.completed", {})
+        refusal_reasons = ("SAFETY", "RECITATION", "BLOCKLIST", "PROHIBITED_CONTENT", "SPII")
+        return {
+            "output": {"role": "model", "parts": parts},
+            "usage": self.usage(usage_meta),
+            "model": model_ver,
+            "status": "incomplete" if finish == "MAX_TOKENS" else "completed",
+            "refusal": {"type": "refusal"} if finish in refusal_reasons else None,
+            "incomplete_details": {"reason": "length"} if finish == "MAX_TOKENS" else None,
+        }
+
+
+PROVIDERS = {RESPONSES: Responses, CHAT: Chat, ANTHROPIC: Anthropic, COPILOT: Copilot, GOOGLE: Google}
 
 
 # ---- switching APIs mid-session (/model across Responses, Anthropic Messages and Chat Completions) ----------------- #
-FORMAT_NAMES = {RESPONSES: "OpenAI Responses", ANTHROPIC: "Anthropic Messages", CHAT: "Chat Completions"}
+FORMAT_NAMES = {
+    RESPONSES: "OpenAI Responses",
+    ANTHROPIC: "Anthropic Messages",
+    CHAT: "Chat Completions",
+    GOOGLE: "Google Gemini",
+}
 _OTHER_URL_IMAGE = "[harness] an image that was not inline data was left out when the transcript changed format"
 _ANTHROPIC_TOOL_ID = re.compile(r"^[a-zA-Z0-9_-]{1,64}$")
 
@@ -1882,14 +2180,122 @@ def chat_to_responses(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
     return out
 
 
+def responses_to_google(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """A Responses transcript as Google Gemini native contents items."""
+    out: list[dict[str, Any]] = []
+    google = Google()
+    for it in items:
+        t, role = it.get("type"), it.get("role")
+        if t == "reasoning":
+            continue
+        if t == "function_call":
+            try:
+                args = json.loads(it.get("arguments") or "{}")
+            except ValueError:
+                args = {}
+            part = {
+                "functionCall": {"name": it.get("name") or "", "args": args if isinstance(args, dict) else {}},
+                "_call_id": it.get("call_id") or "",
+            }
+            if out and out[-1].get("role") == "model":
+                out[-1]["parts"].append(part)
+            else:
+                out.append({"role": "model", "parts": [part]})
+        elif t == "function_call_output":
+            o = it.get("output")
+            text = o if isinstance(o, str) else _plain(o)
+            part = {
+                "functionResponse": {"name": "", "response": {"output": text}},
+                "_call_id": it.get("call_id") or "",
+            }
+            if out and out[-1].get("role") == "user":
+                out[-1]["parts"].append(part)
+            else:
+                out.append({"role": "user", "parts": [part]})
+        elif role in ("developer", "system"):
+            out.append(google.note(_plain(it.get("content"))))
+        elif role == "user":
+            c = it.get("content")
+            parts = [{"type": "input_text", "text": c}] if isinstance(c, str) else _responses_parts(c or [])
+            msg = google.user(parts)
+            if out and out[-1].get("role") == "user":
+                out[-1]["parts"].extend(msg["parts"])
+            else:
+                out.append(msg)
+        elif role == "assistant":
+            text = _plain(it.get("content"))
+            if text:
+                if out and out[-1].get("role") == "model":
+                    out[-1]["parts"].append({"text": text})
+                else:
+                    out.append({"role": "model", "parts": [{"text": text}]})
+    return out
+
+
+def google_to_responses(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """A Google Gemini native transcript as Responses items."""
+    out: list[dict[str, Any]] = []
+    for it in items:
+        role = it.get("role")
+        parts = it.get("parts") or []
+        if role == "user":
+            user_parts: list[dict[str, Any]] = []
+            for p in parts:
+                if not isinstance(p, dict):
+                    continue
+                if "functionResponse" in p:
+                    if user_parts:
+                        out.append({"type": "message", "role": "user", "content": user_parts})
+                        user_parts = []
+                    fr = p["functionResponse"] or {}
+                    resp = fr.get("response")
+                    text = resp.get("output") if isinstance(resp, dict) and "output" in resp else json.dumps(resp or "")
+                    cid = p.get("_call_id") or fr.get("id") or ""
+                    out.append({"type": "function_call_output", "call_id": cid, "output": str(text)})
+                elif "inline_data" in p:
+                    ind = p["inline_data"] or {}
+                    mime = ind.get("mime_type") or "image/png"
+                    data = ind.get("data") or ""
+                    if data:
+                        user_parts.append({"type": "input_image", "image_url": f"data:{mime};base64,{data}"})
+                elif "text" in p and p["text"]:
+                    user_parts.append({"type": "input_text", "text": str(p["text"])})
+            if user_parts:
+                out.append({"type": "message", "role": "user", "content": user_parts})
+        elif role == "model":
+            texts: list[dict[str, Any]] = []
+            for n, p in enumerate(parts):
+                if not isinstance(p, dict):
+                    continue
+                if p.get("thought"):
+                    continue
+                if "functionCall" in p:
+                    if texts:
+                        out.append({"type": "message", "role": "assistant", "content": texts})
+                        texts = []
+                    fc = p["functionCall"] or {}
+                    cid = str(p.get("_call_id") or fc.get("id") or f"call_{n}")
+                    out.append({
+                        "type": "function_call",
+                        "call_id": cid,
+                        "name": fc.get("name") or "",
+                        "arguments": json.dumps(fc.get("args") or {}),
+                    })
+                elif "text" in p and p["text"]:
+                    texts.append({"type": "output_text", "text": str(p["text"])})
+            if texts:
+                out.append({"type": "message", "role": "assistant", "content": texts})
+    return out
+
+
 def convert(items: list[dict[str, Any]], src: str, dst: str) -> list[dict[str, Any]] | None:
     """*items* in the transcript format of *dst*, or None when *src* or *dst* is unknown."""
     if src == dst and src in PROVIDERS:
         return items
     to_resp = {RESPONSES: lambda x: x, ANTHROPIC: to_responses,
-               CHAT: chat_to_responses, COPILOT: chat_to_responses}.get(src)
+               CHAT: chat_to_responses, COPILOT: chat_to_responses, GOOGLE: google_to_responses}.get(src)
     from_resp = {RESPONSES: lambda x: x, ANTHROPIC: to_anthropic,
-                 CHAT: responses_to_chat, COPILOT: responses_to_chat}.get(dst)
+                 CHAT: responses_to_chat, COPILOT: responses_to_chat, GOOGLE: responses_to_google}.get(dst)
     return from_resp(to_resp(items)) if to_resp and from_resp else None
 
 def get(name: str | None) -> Any:

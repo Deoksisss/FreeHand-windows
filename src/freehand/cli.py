@@ -262,9 +262,32 @@ def login_copilot(args: argparse.Namespace) -> int:
     return 0
 
 
+def login_google_account(args: argparse.Namespace) -> int:
+    store = auth.Store()
+    try:
+        acct, _ = auth.google_login(
+            store,
+            client_id=getattr(args, "client_id", None),
+            client_secret=getattr(args, "client_secret", None),
+            new_account=args.new_account,
+            open_browser=(lambda url: None) if args.no_browser else None,
+            project=getattr(args, "project", None),
+        )
+    except auth.AuthError as exc:
+        print(f"Google sign-in failed: {exc}", file=sys.stderr)
+        return 1
+    print(f"Signed in with Google as {acct.get('email') or acct['subject']}.")
+    if args.default:
+        from freehand import session
+        session.set_default_provider(providers.GOOGLE)
+    return 0
+
+
 def cmd_login(args: argparse.Namespace) -> int:
     if args.service == "copilot" and not args.key_env:
         return login_copilot(args)
+    if args.service == "google" and not args.key_env:
+        return login_google_account(args)
     if args.service in GOOGLE_SERVICES and not args.key_env:
         return login_google(args)
     target = key_target(args)
@@ -310,6 +333,15 @@ def cmd_logout(args: argparse.Namespace) -> int:
         print("To revoke authorization, use GitHub Settings > Applications > Authorized OAuth Apps.")
         return 0
     store = auth.Store()
+    if args.service == "google" and not args.key_env:
+        if not store.has_google_login():
+            print("Not signed in with Google.")
+            return 0
+        if auth.google_logout(store):
+            print("Signed out of Google; the token was revoked.")
+        else:
+            print("Signed out of Google locally, but revocation could not be confirmed.")
+        return 0
     target = key_target(args)
     if target:
         print(f"Removed the saved {target[0]} API key." if store.set_api_key(target[2], None)
@@ -344,6 +376,12 @@ def cmd_status(args: argparse.Namespace) -> int:
         print(f"Access token: {'valid for %d min' % (left // 60) if left > 0 else 'expired'} (refreshed automatically)")
     else:
         print("Not signed in with ChatGPT (`freehand login`).")
+    g_acct = store.google_active()
+    g_signed_in = store.has_google_login()
+    if g_signed_in and g_acct:
+        print(f"Signed in with Google as {g_acct.get('email') or g_acct['subject']}")
+    else:
+        print("Not signed in with Google (`freehand login google`).")
     saved = store.api_keys()
     names = sorted({v[2] for v in KEY_SERVICES.values()} | set(saved))
     found = [(n, "environment" if os.environ.get(n) else "saved") for n in names if os.environ.get(n) or n in saved]
@@ -359,7 +397,7 @@ def cmd_status(args: argparse.Namespace) -> int:
     print(f"Provider of new sessions: {settings.get('provider') or providers.RESPONSES}"
           + (" (through the gateway in config.json)" if session.gateway() else ""))
     print(f"Credentials: {store.path}")
-    return 0 if signed_in or found or copilot_ready else 1
+    return 0 if signed_in or g_signed_in or found or copilot_ready else 1
 
 
 def cmd_models(args: argparse.Namespace) -> int:
@@ -404,12 +442,16 @@ def cmd_models(args: argparse.Namespace) -> int:
             token = auth.Store().access_token()
             models = auth.list_models(token, base)
             session.refresh_models(token, base, timeout=5)
+        elif name == providers.GOOGLE and not gw and auth.Store().has_google_login():
+            token = auth.Store().google_access_token()
+            models = [{"slug": m["slug"], "name": m.get("display_name") or m["slug"]}
+                      for m in session.refresh_models(token, base, name, timeout=5)]
         else:
             key = providers.api_key(env)
             if not key and base.rstrip("/") == prov.api_base.rstrip("/"):
                 print(session.credentials_problem({"provider": name}) or f"Set {env}.", file=sys.stderr)
                 return 1
-            if name == providers.ANTHROPIC:
+            if name in (providers.ANTHROPIC, providers.GOOGLE):
                 models = [{"slug": m["slug"], "name": m.get("display_name") or m["slug"]}
                           for m in session.refresh_models(key, base, name, timeout=5)]
             else:
@@ -1230,10 +1272,10 @@ def main(argv: list[str] | None = None) -> int:
     sub = parser.add_subparsers(dest="command")
     p = sub.add_parser("login", help="Continue with ChatGPT (your ChatGPT plan), or save an API key: "
                                      "`login openai`, `login anthropic`, or sign in with `login copilot`")
-    p.add_argument("service", nargs="?", default="chatgpt", choices=["chatgpt", "copilot", *KEY_SERVICES,
+    p.add_argument("service", nargs="?", default="chatgpt", choices=["chatgpt", "copilot", "google", *KEY_SERVICES,
                                                                      *GOOGLE_SERVICES],
-                   help="chatgpt (the default) signs in through the browser; openai and anthropic ask for an API key; "
-                        "vertex and vertex-claude use the Google Cloud sign-in")
+                   help="chatgpt (the default) and google sign in through the browser; openai and anthropic ask for "
+                        "an API key; vertex and vertex-claude use the Google Cloud sign-in")
     p.add_argument("--key-env", metavar="NAME", help="save a key under this variable's name instead, for a gateway "
                    'or another service that config.json names with "api_key_env"')
     p.add_argument("--default", action="store_true", help="make this the provider of new sessions")
@@ -1241,14 +1283,16 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--resource", help="the resource name in an Azure service's address (azure, azure-claude)")
     p.add_argument("--deployment", help="the deployment name an Azure service calls the model by")
     p.add_argument("--project", help="the Google Cloud project of a Vertex AI service (default GOOGLE_CLOUD_PROJECT)")
-    p.add_argument("--new-account", action="store_true", help="register another ChatGPT account")
+    p.add_argument("--client-id", help="Google OAuth client ID for `login google` (or FREEHAND_GOOGLE_CLIENT_ID)")
+    p.add_argument("--client-secret", help="Google OAuth client secret (or FREEHAND_GOOGLE_CLIENT_SECRET)")
+    p.add_argument("--new-account", action="store_true", help="register another account")
     p.add_argument("--port", type=int, default=auth.DEFAULT_PORT, help="local callback port (default 1455)")
     p.add_argument("--no-browser", action="store_true", help="print the sign-in link instead of opening a browser")
     p.add_argument("--allow-plaintext", action="store_true", help="copilot: agree, without being asked, that the "
                    "GitHub sign-in is kept in a file under Freehand's home instead of the system keychain")
     p.set_defaults(func=cmd_login)
-    p = sub.add_parser("logout", help="revoke and remove the ChatGPT sign-in, or remove a saved API key")
-    p.add_argument("service", nargs="?", default="chatgpt", choices=["chatgpt", "copilot", *KEY_SERVICES])
+    p = sub.add_parser("logout", help="revoke and remove the ChatGPT/Google sign-in, or remove a saved API key")
+    p.add_argument("service", nargs="?", default="chatgpt", choices=["chatgpt", "copilot", "google", *KEY_SERVICES])
     p.add_argument("--key-env", metavar="NAME", help="remove the key saved under this variable's name")
     p.set_defaults(func=cmd_logout)
     sub.add_parser("status", help="show the sign-in and which API keys are there").set_defaults(func=cmd_status)

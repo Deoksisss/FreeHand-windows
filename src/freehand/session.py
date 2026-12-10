@@ -31,8 +31,13 @@ from freehand.runtime.agent import DEFAULT_CONFIG, _find_shell, base_model
 
 PROMPT = Path(__file__).resolve().parent / "prompt.md"
 DEFAULT_MODEL = "gpt-6.1-sol"
-DEFAULT_MODELS = {providers.RESPONSES: DEFAULT_MODEL, providers.ANTHROPIC: "claude-opus-5-5", providers.CHAT: None,
-                  providers.COPILOT: "auto"}
+DEFAULT_MODELS = {
+    providers.RESPONSES: DEFAULT_MODEL,
+    providers.ANTHROPIC: "claude-opus-5-5",
+    providers.CHAT: None,
+    providers.COPILOT: "auto",
+    providers.GOOGLE: "gemini-4-neon",
+}
 DEFAULT_CATALOG_URL = "https://models.dev/api.json"
 TRASHED_AT = ".trashed-at"
 # Appended to the system prompt in web and desktop sessions only, the interfaces that render Markdown images; the
@@ -61,6 +66,7 @@ PROJECT_FILES = ("AGENTS.md", "CLAUDE.md")     # per directory, the first that e
 SERVICES: dict[str, dict[str, Any]] = {
     "openai": {"label": "OpenAI", "provider": providers.RESPONSES, "api_key_env": "OPENAI_API_KEY"},
     "anthropic": {"label": "Anthropic", "provider": providers.ANTHROPIC, "api_key_env": "ANTHROPIC_API_KEY"},
+    "google": {"label": "Google Account", "provider": providers.GOOGLE, "auth": "google", "model": "gemini-4-neon"},
     "openrouter": {"label": "OpenRouter", "provider": providers.CHAT, "api_key_env": "OPENROUTER_API_KEY",
                    "api_base": "https://openrouter.ai/api/v1", "model": "anthropic/claude-opus-5.5"},
     "gemini": {"label": "Google Gemini", "provider": providers.CHAT, "api_key_env": "GEMINI_API_KEY",
@@ -414,6 +420,14 @@ def credentials_problem(cfg: dict[str, Any]) -> str | None:
         return None if copilot.ready() else "Not signed in with GitHub Copilot. Run `freehand login copilot`."
     mode = str(cfg.get("auth") or "auto")
     env = str(providers.key_env(cfg, prov) or "")
+    if name == providers.GOOGLE:
+        if mode in ("auto", "google") and auth.Store().has_google_login():
+            return None
+        if mode in ("auto", "api_key") and providers.api_key(env):
+            return None
+        if mode == "google":
+            return auth.google_problem()
+        return "Not signed in with Google. Run `freehand login google` or set GEMINI_API_KEY."
     if mode == "google":
         return auth.google_problem()
     if mode == "none" or name == providers.CHAT:
@@ -431,6 +445,7 @@ def credentials_problem(cfg: dict[str, Any]) -> str | None:
         return "Not signed in with ChatGPT. Run `freehand login`."
     return ("Not signed in. One of these sets Freehand up:\n"
             "  freehand login             sign in with ChatGPT (uses your Plus or Pro plan)\n"
+            "  freehand login google      sign in with your Google account\n"
             f"  freehand login openai      save an OpenAI API key (or set {env})\n"
             "  freehand login anthropic   save an Anthropic API key and use Claude models")
 
@@ -451,6 +466,31 @@ def refresh_models(token: str, api_base: str, provider: str = providers.RESPONSE
             # One page is enough for discovery; iterating the SDK pager can issue unbounded requests.
             models = [{"slug": m.id, "display_name": m.display_name, "context_window": m.max_input_tokens,
                        "visibility": "list"} for m in client.models.list(limit=1000).data]
+    elif provider == providers.GOOGLE:
+        import urllib.request
+        url = f"{api_base.rstrip('/')}/models"
+        headers = {"Accept": "application/json"}
+        if token.startswith("AIza"):
+            headers["x-goog-api-key"] = token
+        else:
+            headers["Authorization"] = f"Bearer {token}"
+        req = urllib.request.Request(url, headers=headers)
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            data = json.loads(resp.read().decode("utf-8", "replace"))
+        models = []
+        for m in data.get("models") or []:
+            if not isinstance(m, dict) or not m.get("name"):
+                continue
+            methods = m.get("supportedGenerationMethods")
+            if isinstance(methods, list) and "generateContent" not in methods:
+                continue
+            slug = str(m["name"]).removeprefix("models/")
+            models.append({
+                "slug": slug,
+                "display_name": m.get("displayName") or slug,
+                "context_window": m.get("inputTokenLimit"),
+                "visibility": "list",
+            })
     else:
         data = auth.get_json(f"{api_base.rstrip('/')}/models", token, timeout=timeout)
         models = data.get("models") or [
