@@ -395,7 +395,7 @@ class Stdio:
 
     def write(self) -> None:
         fd = sys.stdout.fileno()
-        if os.name != "nt":
+        if not _is_windows():
             os.set_blocking(fd, False)
         try:
             while not self.stopped.is_set():
@@ -405,7 +405,7 @@ class Stdio:
                     if self.done.is_set():
                         return
                     continue
-                if os.name == "nt":
+                if _is_windows():
                     while data and not self.stopped.is_set():
                         data = data[os.write(fd, data):]
                     continue
@@ -425,6 +425,10 @@ class Stdio:
             self.stopped.set()                 # however the writer ends, no sender is left waiting for room
 
 
+def _is_windows() -> bool:
+    return os.name == "nt"
+
+
 def run(overrides: dict[str, Any] | None = None) -> int:
     wire = Stdio()
     server = Server(wire.send, overrides)
@@ -438,7 +442,7 @@ def run(overrides: dict[str, Any] | None = None) -> int:
     try:
         fd = sys.stdin.fileno()
         while not wire.stopped.is_set():
-            if os.name != "nt" and not select.select([fd], [], [], .1)[0]:
+            if not _is_windows() and not select.select([fd], [], [], .1)[0]:
                 continue
             chunk = os.read(fd, 65536)
             if not chunk:

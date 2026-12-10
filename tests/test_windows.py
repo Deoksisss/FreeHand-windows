@@ -33,7 +33,7 @@ def test_windows_core_env_vars_preserved():
 
 
 def test_find_shell_windows_prefers_git_bash_over_wsl_and_falls_back(monkeypatch, tmp_path):
-    monkeypatch.setattr(agent.os, "name", "nt")
+    monkeypatch.setattr(agent, "_is_windows", lambda: True)
     git_bash = tmp_path / "Git" / "bin" / "bash.exe"
     git_bash.parent.mkdir(parents=True)
     git_bash.write_text("", encoding="utf-8")
@@ -63,7 +63,7 @@ def test_find_shell_windows_prefers_git_bash_over_wsl_and_falls_back(monkeypatch
 
 def test_kill_process_tree_windows_uses_taskkill(monkeypatch):
     calls: list[list[str]] = []
-    monkeypatch.setattr(agent.os, "name", "nt")
+    monkeypatch.setattr(agent, "_is_windows", lambda: True)
     monkeypatch.setattr(
         agent.subprocess,
         "run",
@@ -133,7 +133,7 @@ def test_cli_does_not_block_win32(monkeypatch, capsys):
 
 
 def test_acp_stdio_windows_avoids_select_and_set_blocking(monkeypatch):
-    monkeypatch.setattr(acp.os, "name", "nt")
+    monkeypatch.setattr(acp, "_is_windows", lambda: True)
     monkeypatch.setattr(acp.os, "set_blocking", lambda *a, **kw: (_ for _ in ()).throw(AssertionError("set_blocking")))
     monkeypatch.setattr(acp.select, "select", lambda *a, **kw: (_ for _ in ()).throw(AssertionError("select")))
 
@@ -150,7 +150,7 @@ def test_acp_stdio_windows_avoids_select_and_set_blocking(monkeypatch):
 
 def test_windows_terminal_pipe_fallback(monkeypatch, tmp_path):
     import threading
-    monkeypatch.setattr(terminals.os, "name", "nt")
+    monkeypatch.setattr(terminals, "_is_windows", lambda: True)
     killed: list[int] = []
     done = threading.Event()
 

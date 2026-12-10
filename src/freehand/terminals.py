@@ -15,6 +15,10 @@ from pathlib import Path
 from typing import Any
 
 
+def _is_windows() -> bool:
+    return os.name == "nt"
+
+
 class Terminal:
     def __init__(self, cwd: Path, owner: str) -> None:
         self.id, self.owner, self.cwd, self.name = uuid.uuid4().hex, owner, str(cwd), ""
@@ -22,7 +26,7 @@ class Terminal:
         self.output, self.offset = "", 0
         self.started = time.time()
         self.fd: int | None = None
-        if os.name == "posix":
+        if not _is_windows() and os.name == "posix":
             import fcntl
             import termios
             self.fd, slave = os.openpty()

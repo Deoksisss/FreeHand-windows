@@ -79,8 +79,12 @@ H = Path(os.environ.get("FREEHAND_SESSION", "/freehand"))
 RUNTIME_DIR = Path(__file__).resolve().parent
 
 
+def _is_windows() -> bool:
+    return os.name == "nt"
+
+
 def _find_shell() -> tuple[str, list[str]]:
-    if os.name != "nt":
+    if not _is_windows():
         return shutil.which("bash") or shutil.which("sh") or "bash", ["-lc"]
     bash = shutil.which("bash")
     # System32\bash.exe is the WSL launcher, which fails when no WSL distro is installed; prefer native Git Bash.
@@ -105,7 +109,7 @@ def _find_shell() -> tuple[str, list[str]]:
 
 
 def _kill_process_tree(proc: subprocess.Popen[Any]) -> None:
-    if os.name == "nt":
+    if _is_windows():
         try:
             subprocess.run(
                 ["taskkill", "/F", "/T", "/PID", str(proc.pid)],
