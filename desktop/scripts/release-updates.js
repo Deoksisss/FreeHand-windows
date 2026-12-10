@@ -5,7 +5,7 @@ const crypto = require("node:crypto");
 const { execFileSync } = require("node:child_process");
 const yaml = require("js-yaml");
 const semver = require("semver");
-const REPO = "microsoft/FreeHand";
+const REPO = process.env.GITHUB_REPOSITORY || "microsoft/FreeHand";
 
 function settings(version, channel, macSigned) {
   if (semver.valid(version) !== version || !["preview", "stable"].includes(channel)
@@ -108,13 +108,13 @@ function publish(directory, { version, channel, macSigned, commit }, run = execF
     }
     if (object.type !== "commit" || object.sha !== commit) throw new Error("Existing tag points to another commit");
   }
-  const { mac, linux } = assets(version);
-  const expected = [...mac, ...linux, ...mac.map((name) => `${name}.blockmap`),
-    "latest-mac.yml", "latest-linux.yml", "SHA256SUMS-desktop.txt"].sort();
+  const { mac, linux, win } = assets(version);
+  const expected = [...mac, ...linux, ...win, ...mac.map((name) => `${name}.blockmap`),
+    "latest-mac.yml", "latest-linux.yml", "latest.yml", "SHA256SUMS-desktop.txt"].sort();
   if (JSON.stringify(fs.readdirSync(directory).sort()) !== JSON.stringify(expected)) {
     throw new Error("Release directory must contain exactly the merged desktop assets");
   }
-  for (const manifest of ["latest-mac.yml", "latest-linux.yml"]) {
+  for (const manifest of ["latest-mac.yml", "latest-linux.yml", "latest.yml"]) {
     const info = yaml.load(fs.readFileSync(path.join(directory, manifest), "utf8"));
     if (info.version !== version || info.freehandUpdateChannel !== channel
       || (manifest === "latest-mac.yml" && info.freehandMacSigned !== macSigned)) {
