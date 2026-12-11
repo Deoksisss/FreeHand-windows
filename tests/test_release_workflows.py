@@ -177,7 +177,7 @@ def test_desktop_publishing_joins_all_platforms_and_never_lets_builders_upload()
     assert "options: [preview, stable]" in source and "default: preview" in source
     assert "group: desktop-release" in source and "cancel-in-progress: false" in source
     publishing = job(source, "publish")
-    assert "needs: [checks, package]" in publishing
+    assert "needs: [checks, package, windows-installer]" in publishing
     assert "if: inputs.publish" in publishing
     assert "always()" not in publishing and "continue-on-error" not in source
     assert "merge-multiple: true" not in publishing
@@ -209,7 +209,7 @@ def test_linux_desktop_release_builds_and_collects_rpm_alongside_existing_format
     source = (WORKFLOWS / "desktop-release.yml").read_text()
     packaging = job(source, "package")
     # The native Ubuntu runner is x64; the bundled CLI and Electron must have the same architecture.
-    assert "os: [macos-15, macos-15-intel, ubuntu-24.04, windows-latest]" in packaging
+    assert "os: [macos-15, macos-15-intel, ubuntu-24.04]" in packaging
     linux_deps = re.search(
         r"(?ms)^      - name: Install Linux packaging tools\n(.*?)(?=^      - )", packaging,
     )
@@ -223,3 +223,14 @@ def test_linux_desktop_release_builds_and_collects_rpm_alongside_existing_format
     assert "--publish always" not in source
     assert "release-updates.js publish" in job(source, "publish")
     assert "npx electron-builder --publish never $extra" in packaging
+
+
+def test_windows_installer_is_available_independently_of_the_release_checks():
+    source = (WORKFLOWS / "desktop-release.yml").read_text()
+    windows = job(source, "windows-installer")
+    assert "needs:" not in windows and "secrets." not in windows
+    assert "runs-on: windows-latest" in windows
+    assert "--win nsis --x64 --publish never" in windows
+    assert "npm run bundle:cli" in windows and "npm run test:updates" in windows
+    assert 'test -s "dist/Freehand-Setup-${version}.exe"' in windows
+    assert "name: Freehand-windows-latest" in windows

@@ -24,13 +24,69 @@ jobs:
   checks:
     uses: ./.github/workflows/ci.yml
 
+  windows-installer:
+    runs-on: windows-latest
+    timeout-minutes: 45
+    defaults:
+      run:
+        shell: bash
+    env:
+      RELEASE_CHANNEL: ${{ inputs.channel }}
+      MAC_SIGNED: ${{ !inputs.allow_unsigned }}
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@d0cc045d04ccac9d8b7881df0226f9e82c39688e # v6
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: '22'
+          cache: npm
+          cache-dependency-path: desktop/package-lock.json
+      - run: uv sync --locked
+      - run: npm ci
+        working-directory: desktop
+      - run: python ../.github/scripts/npm_audit.py
+        working-directory: desktop
+      - run: npm run test:build-deps
+        working-directory: desktop
+      - run: npm run test:updates
+        working-directory: desktop
+      - name: Validate release channel
+        working-directory: desktop
+        run: |
+          node -e 'require("./scripts/release-updates").settings(require("./package.json").version,
+            process.env.RELEASE_CHANNEL, process.env.MAC_SIGNED === "true")'
+      - name: Require matching release versions
+        run: |
+          uv run python -c "import json; from freehand import __version__; \
+          assert __version__ == json.load(open('desktop/package.json'))['version'], \
+          'Set matching CLI and desktop release versions before publishing'"
+      - name: Build Windows installer
+        working-directory: desktop
+        run: |
+          npm run bundle:cli
+          npx electron-builder --win nsis --x64 --publish never \
+            --config.extraMetadata.freehandUpdateChannel="$RELEASE_CHANNEL" \
+            --config.extraMetadata.freehandMacSigned="$MAC_SIGNED"
+          version=$(node -p 'require("./package.json").version')
+          test -s "dist/Freehand-Setup-${version}.exe"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: Freehand-windows-latest
+          if-no-files-found: error
+          path: |
+            desktop/dist/*.exe
+            desktop/dist/*.blockmap
+            desktop/dist/latest.yml
+
   package:
     needs: checks
     timeout-minutes: 45
     strategy:
       fail-fast: false
       matrix:
-        os: [macos-15, macos-15-intel, ubuntu-24.04, windows-latest]
+        os: [macos-15, macos-15-intel, ubuntu-24.04]
     runs-on: ${{ matrix.os }}
     env:
       RELEASE_CHANNEL: ${{ inputs.channel }}
@@ -128,7 +184,6 @@ jobs:
           name: Freehand-${{ matrix.os }}
           path: |
             desktop/dist/*.dmg
-            desktop/dist/*.exe
             desktop/dist/*.zip
             desktop/dist/*.AppImage
             desktop/dist/*.deb
@@ -137,7 +192,7 @@ jobs:
             desktop/dist/*.blockmap
 
   publish:
-    needs: [checks, package]
+    needs: [checks, package, windows-installer]
     if: inputs.publish
     timeout-minutes: 15
     runs-on: ubuntu-24.04
